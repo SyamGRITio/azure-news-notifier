@@ -77,7 +77,7 @@ def parse_timestamp(value: str) -> datetime:
             raise ValueError
         return result.astimezone(UTC)
     except (ValueError, AttributeError):
-        raise ValueError("DELIVERY_START_AT must be an ISO datetime with timezone") from None
+        raise ValueError("Expected an ISO datetime with timezone") from None
 
 
 def _published_at(node: Element) -> datetime | None:

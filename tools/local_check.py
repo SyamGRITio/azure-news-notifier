@@ -1,4 +1,4 @@
-"""ローカル確認専用。デモ・RSS確認・1記事接続確認は通常処理から分離します。"""
+"""ローカル検証用CLI。"""
 
 import argparse
 import json
@@ -14,7 +14,7 @@ from urllib.error import HTTPError, URLError
 from dotenv import load_dotenv
 
 from notifier.core import run
-from notifier.feed_parser import has_japanese, parse_feed, parse_timestamp
+from notifier.feed_parser import has_japanese, parse_feed
 from notifier.http_client import HttpClient, RedirectBlockedError, ResponseTooLargeError
 from notifier.models import Article, DeliveryState, Digest
 from notifier.notifications.line import LineNotifier
@@ -23,13 +23,15 @@ from notifier.settings import load_settings
 from notifier.state_store import JsonStateStore
 from notifier.translation import FoundryTranslator
 
+APP_DIR = Path(__file__).resolve().parents[1] / "app"
+
 
 class ConfigurationError(ValueError):
     """秘密の値を含めずに案内できる設定エラー。"""
 
 
 def load_local_environment(path: Path | None = None) -> None:
-    path = path or Path(__file__).resolve().parent / ".env"
+    path = path or APP_DIR / ".env"
     load_dotenv(path, override=False, encoding="utf-8-sig")
     required = ("FOUNDRY_ENDPOINT", "SLACK_WEBHOOK_URL")
     missing = [name for name in required if not os.environ.get(name, "").strip()]
@@ -244,7 +246,6 @@ def _run_live(feeds_path: Path, state_path: Path, month: str, *, smoke_test: boo
                 if token and recipient
                 else None
             )
-            legacy_start = os.environ.get("DELIVERY_START_AT")
             run(
                 feeds,
                 http.get,
@@ -253,7 +254,6 @@ def _run_live(feeds_path: Path, state_path: Path, month: str, *, smoke_test: boo
                 state,
                 month,
                 store.save,
-                start_at=parse_timestamp(legacy_start) if legacy_start is not None else None,
                 monthly_limit=settings.monthly_limit,
                 collect_since_last_run=True,
                 lookback_hours=settings.lookback_hours,
@@ -275,7 +275,7 @@ def _run_live(feeds_path: Path, state_path: Path, month: str, *, smoke_test: boo
 
 def send_preview(feeds_path: Path, article_url: str) -> None:
     """実RSSの指定記事を1件だけ送る。翻訳・配信履歴の更新は行わない。"""
-    load_dotenv(Path(__file__).resolve().parent / ".env", override=False, encoding="utf-8-sig")
+    load_dotenv(APP_DIR / ".env", override=False, encoding="utf-8-sig")
     http = HttpClient()
     article = None
     for feed_url in _load_feeds(feeds_path):
@@ -311,9 +311,7 @@ def main() -> int:
     )
     modes.add_argument("--preview-test", action="store_true", help="実RSSの記事1件を送信する")
     parser.add_argument("--article-url", help="プレビュー確認する記事のURL")
-    parser.add_argument(
-        "--feeds", type=Path, default=Path(__file__).resolve().parent / "settings.json"
-    )
+    parser.add_argument("--feeds", type=Path, default=APP_DIR / "settings.json")
     parser.add_argument("--state", type=Path, default=Path(".notifier-state.json"))
     args = parser.parse_args()
     month = datetime.now(JST).strftime("%Y-%m")

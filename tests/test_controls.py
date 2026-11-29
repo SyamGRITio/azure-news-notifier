@@ -685,3 +685,34 @@ def test_line_midnight_during_sending_refreshes_day_and_month():
     assert result.sent == 20 and len(http.posts) == 2
     assert state.line_day == "2027-01-01" and state.line_requests_today == 1
     assert state.line_month == "2027-01" and state.line_month_used == 1
+
+
+def test_new_translation_wait_does_not_block_saved_line_delivery(tmp_path):
+    from notifier.models import PendingArticle
+    from notifier.translation import TranslationDeferred
+
+    old = Article("保存済み訳文", "概要", "https://example.com/old", NOW.replace(day=1, hour=6))
+    store = JsonStateStore(tmp_path / "state.json")
+    state = DeliveryState("2026-12", 1, {old.url}, set())
+    state.pending[old.url] = PendingArticle(old, "feed", old)
+    http = LineHttp()
+    line = LineNotifier("fake", "U" + "0" * 32, http)
+
+    def wait_for_translation(_):
+        raise TranslationDeferred("wait", request_sent=False)
+
+    result = run(
+        ["feed"],
+        lambda _: rss(("new", "English new", NOW.isoformat())),
+        wait_for_translation,
+        lambda _: None,
+        state,
+        "2026-12",
+        store.save,
+        now=NOW,
+        send_line_batch=lambda digest: line.send_many(digest, state, store.save, now=NOW),
+    )
+    assert result.deferred and result.sent_slack == 0 and result.sent_line == 1
+    assert store.load().line_delivered_urls == {old.url}
+    assert set(store.load().pending) == {"https://example.com/new"}
+    assert store.load().translation_attempts == 1

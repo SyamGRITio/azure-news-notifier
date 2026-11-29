@@ -7,5 +7,3 @@ __pycache__/
 *.egg-info/
 .notifier-state*
 local.settings.json
-local_check.py
-notifier/__main__.py

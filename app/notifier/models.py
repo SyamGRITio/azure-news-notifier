@@ -4,7 +4,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 
-# dataclassは、記事の項目をまとめて持つための仕組みです。
 @dataclass(frozen=True)
 class Article:
     title: str
@@ -15,7 +14,7 @@ class Article:
 
 @dataclass
 class PendingArticle:
-    """配信完了までだけ保持する記事。分析用の履歴ではありません。"""
+    """未配信記事と再利用する翻訳結果。"""
 
     article: Article
     source: str

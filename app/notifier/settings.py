@@ -1,4 +1,4 @@
-"""利用者が編集する通常設定はsettings.jsonの1枚に集める。秘密情報は含めない。"""
+"""配信設定の読み込みと検証。"""
 
 import json
 from dataclasses import dataclass
@@ -23,7 +23,7 @@ class Settings:
 
     @property
     def requests_per_minute(self) -> int:
-        # この公開構成のgpt-5-nanoでは、現在確認した1ユニット=1RPM/1000TPMを使用。
+        # gpt-5-nanoの換算比率：1 RPM / 1,000 TPM。
         return self.foundry_capacity
 
     @property

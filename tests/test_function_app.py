@@ -40,9 +40,11 @@ def test_timer_skips_concurrent_run(monkeypatch):
 @pytest.mark.parametrize("lost", [False, True])
 def test_azure_wiring_uses_identity_blob_and_checks_lock_before_send(monkeypatch, lost):
     events = []
-    monkeypatch.setenv("DELIVERY_START_AT", "2026-11-16T00:00:00+09:00")
+    clock = [100.0]
+    monkeypatch.setattr(function_app.time, "monotonic", lambda: clock[0])
+    monkeypatch.setenv("DELIVERY_START_AT", "obsolete-invalid-value")
     monkeypatch.setenv("FOUNDRY_ENDPOINT", "https://example.openai.azure.com")
-    monkeypatch.setenv("FOUNDRY_DEPLOYMENT", "gpt-5-nano")
+    monkeypatch.setenv("FOUNDRY_DEPLOYMENT", "obsolete-model-name")
     monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/services/TEST")
     monkeypatch.setenv("STATE_BLOB_URL", "https://example.blob.core.windows.net/state/state.json")
 
@@ -90,6 +92,7 @@ def test_azure_wiring_uses_identity_blob_and_checks_lock_before_send(monkeypatch
 
     class Translator:
         def __init__(self, endpoint, deployment, token, http, **limits):
+            assert deployment == "gpt-5-nano"
             assert token() == "fake-token"
             assert limits["requests_per_minute"] == 20
             assert limits["tokens_per_minute"] == 20000
@@ -104,11 +107,20 @@ def test_azure_wiring_uses_identity_blob_and_checks_lock_before_send(monkeypatch
         def send(self, digest):
             events.append("send")
 
-    def workflow(feeds, fetch, translate, send, state, month, save, *, start_at, **controls):
-        assert start_at.isoformat() == "2026-11-15T15:00:00+00:00"
+    def workflow(feeds, fetch, translate, send, state, month, save, **controls):
+        assert "start_at" not in controls
         assert len(feeds) == 9
         assert controls["monthly_limit"] == 300
         assert controls["collect_since_last_run"] is True
+        clock[0] = 954.9
+        assert controls["has_time"]()
+        clock[0] = 955.0
+        assert not controls["has_time"]()
+        clock[0] = 1199.9
+        assert controls["can_send_line"]()
+        clock[0] = 1200.0
+        assert not controls["can_send_line"]()
+        clock[0] = 100.0
         send(Digest((), is_summary=True))
         save(state)
         return Digest((), is_summary=True)
@@ -126,13 +138,3 @@ def test_azure_wiring_uses_identity_blob_and_checks_lock_before_send(monkeypatch
     else:
         function_app.run_azure()
         assert events == ["lock-check", "send", "save"]
-
-
-@pytest.mark.parametrize("value", ["", "not-a-date", "2026-11-16", "2026-11-16T00:00:00"])
-def test_invalid_start_setting_stops_before_azure_access(monkeypatch, value):
-    monkeypatch.setenv("DELIVERY_START_AT", value)
-    monkeypatch.setattr(
-        function_app, "ManagedIdentityCredential", lambda: pytest.fail("Azure access")
-    )
-    with pytest.raises(ValueError, match="DELIVERY_START_AT"):
-        function_app.run_azure()

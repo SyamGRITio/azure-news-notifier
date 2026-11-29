@@ -180,7 +180,16 @@ def run(
     )
     if daily_limit is not None:
         selected = selected[:daily_limit]
-    delivered, line_ready = {}, []
+    delivered = {}
+    # 保存済み訳文は新着の翻訳待ちに巻き込まず、LINE送信へ進める。
+    line_ready = {
+        item.article.url: item.translated
+        for item in selected
+        if send_line_batch is not None
+        and item.translated is not None
+        and item.article.url not in state.line_delivered_urls
+        and item.article.url not in state.line_uncertain_urls
+    }
     translation_failures = sent_slack = sent_line = 0
     translation_limited = False
     deferred = collection_deferred
@@ -231,7 +240,7 @@ def run(
             and url not in state.line_uncertain_urls
         ):
             if send_line_batch is not None:
-                line_ready.append(article)
+                line_ready[url] = article
             else:
                 try:
                     send_line(Digest((article,)))
@@ -252,7 +261,7 @@ def run(
     if line_ready and can_send_line():
         line_before = set(state.line_delivered_urls)
         try:
-            outcome = send_line_batch(Digest(tuple(line_ready)))
+            outcome = send_line_batch(Digest(tuple(line_ready.values())))
             if outcome.notice:
                 notices.append(outcome.notice)
         except Exception as error:

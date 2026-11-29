@@ -1,6 +1,26 @@
 import local_check as cli
 
 
+def test_local_tool_is_separate_from_deployed_application():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    assert Path(cli.__file__).resolve() == root / "tools" / "local_check.py"
+    assert not (root / "app" / "local_check.py").exists()
+    assert not (root / "app" / "notifier" / "__main__.py").exists()
+
+
+def test_moved_tool_keeps_environment_file_in_app(monkeypatch):
+    from pathlib import Path
+
+    paths = []
+    monkeypatch.setattr(cli, "load_dotenv", lambda path, **_: paths.append(path))
+    monkeypatch.setenv("FOUNDRY_ENDPOINT", "https://example.openai.azure.com")
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/services/TEST")
+    cli.load_local_environment()
+    assert paths == [Path(__file__).resolve().parents[1] / "app" / ".env"]
+
+
 def test_default_demo_is_offline_and_does_not_save_state(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["notifier"])

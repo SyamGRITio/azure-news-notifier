@@ -26,7 +26,7 @@ def _units(text):
 
 
 def _messages(articles, *, test=False):
-    """記事の途中で切らず、1メッセージ5000文字以内にまとめる。本文は従来と同じ。"""
+    """記事を分断せず、1メッセージ5000文字・1リクエスト5メッセージ以内に分割する。"""
     heading = "【動作確認｜実RSS記事】" if test else "【Azure Functions｜RSS配信】"
     text = heading
     messages, included = [], []

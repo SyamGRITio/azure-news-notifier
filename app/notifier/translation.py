@@ -50,7 +50,7 @@ class FoundryTranslator:
             raise ValueError("Unsupported Foundry endpoint path")
         if not re.fullmatch(r"[A-Za-z0-9_-]+", deployment):
             raise ValueError("Invalid deployment name")
-        # PortalのプロジェクトURLも、実接続確認済みのOpenAI互換APIへ揃えます。
+        # プロジェクトURLもOpenAI互換APIの接続先へ正規化する。
         host = parts.hostname.replace(".services.ai.azure.com", ".openai.azure.com")
         self._url = f"https://{host}/openai/v1/chat/completions"
         self._deployment = deployment

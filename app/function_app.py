@@ -1,4 +1,4 @@
-"""Azure側の起動口。認証・Blob保存を用意して、共通の配信処理へ渡す。"""
+"""Azure Functionsのタイマー起動と依存サービスの構成。"""
 
 import logging
 import os
@@ -11,7 +11,6 @@ from azure.identity import ManagedIdentityCredential
 from azure.storage.blob import BlobClient
 
 from notifier.core import run
-from notifier.feed_parser import parse_timestamp
 from notifier.http_client import HttpClient, validate_https_url
 from notifier.notifications.line import LineNotifier
 from notifier.notifications.slack import SlackNotifier
@@ -19,22 +18,27 @@ from notifier.settings import load_settings
 from notifier.state_store import AlreadyRunningError, BlobStateStore
 from notifier.translation import FoundryTranslator
 
-# 読む順番は daily_news → run_azure → notifier/core.py の run です。
 app = func.FunctionApp()
 JST = timezone(timedelta(hours=9))
+# 20分の強制終了前に、結果通知と保存の時間を残す。
+LINE_DEADLINE_SECONDS = 18 * 60 + 20
+ARTICLE_FINISH_RESERVE_SECONDS = 45
 
 
 def run_azure():
     """Azure用の設定・認証・保存先を用意し、配信本体へ渡す。"""
     settings = load_settings()
     started = time.monotonic()
-    # 旧設定は移行用に受け付ける。通常は取得元ごとの確認時刻と初回24時間で制御する。
-    legacy_start = os.environ.get("DELIVERY_START_AT")
-    start_at = parse_timestamp(legacy_start) if legacy_start is not None else None
     feeds = settings.feeds
 
     def seconds_left():
         return settings.run_seconds - (time.monotonic() - started)
+
+    def can_process_articles():
+        return seconds_left() > ARTICLE_FINISH_RESERVE_SECONDS
+
+    def can_send_line():
+        return time.monotonic() - started < LINE_DEADLINE_SECONDS
 
     blob_url = os.environ["STATE_BLOB_URL"]
     validate_https_url(blob_url, host_suffix=".blob.core.windows.net")
@@ -49,7 +53,6 @@ def run_azure():
             with store.locked():
                 state = store.load()
                 http = HttpClient()
-                # トークン取得関数を渡し、実際に翻訳するときだけ認証情報を取得します。
                 translator = FoundryTranslator(
                     os.environ["FOUNDRY_ENDPOINT"],
                     settings.deployment,
@@ -112,7 +115,7 @@ def run_azure():
                         digest,
                         state,
                         store.save,
-                        has_time=lambda: time.monotonic() - started < 1100,
+                        has_time=can_send_line,
                     )
 
                 def fetch(url):
@@ -122,7 +125,6 @@ def run_azure():
                     )
                     return http.get(url)
 
-                # ここから先のRSS取得・翻訳・配信の順序はcore.pyに集約します。
                 result = run(
                     feeds,
                     fetch,
@@ -131,11 +133,10 @@ def run_azure():
                     state,
                     datetime.now(JST).strftime("%Y-%m"),
                     store.save,
-                    start_at=start_at,
                     send_line_batch=send_line if line is not None else None,
                     monthly_limit=settings.monthly_limit,
-                    has_time=lambda: seconds_left() > 45,
-                    can_send_line=lambda: time.monotonic() - started < 1100,
+                    has_time=can_process_articles,
+                    can_send_line=can_send_line,
                     collect_since_last_run=True,
                     lookback_hours=settings.lookback_hours,
                     current_time=lambda: datetime.now(JST),
@@ -158,9 +159,7 @@ def run_azure():
                 return result
 
 
-# @はこの関数の起動方法をAzureへ登録する印です。読み込み時に即実行はしません。
 @app.function_name(name="daily_news")
-# 設定ファイルのJST時刻をUTCへ変換する。既定は08:00・20:00の2回。
 @app.timer_trigger(
     schedule=load_settings().schedule, arg_name="timer", run_on_startup=False, use_monitor=True
 )
