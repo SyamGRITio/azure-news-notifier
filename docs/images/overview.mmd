@@ -1,5 +1,0 @@
-flowchart LR
-  rss["RSSを取得"] --> select["新着・未送信を選ぶ"]
-  select --> translate["英語を日本語へ翻訳"]
-  translate --> send["Slack・LINEへ記事を配信"]
-  send --> state["宛先ごとに履歴を保存"]

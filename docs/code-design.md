@@ -1,67 +1,86 @@
-# コードの設計意図
+# アプリの仕組み
 
-## 最初に読む処理
+[README](../README.md) / [設定・運用マニュアル](app-manual.md) / [インフラ設計](design.md)
 
-Azureが起動する入口は `app/function_app.py` の `daily_news` です。そこから `run_azure`、`notifier/core.py` の `run` を呼びます。別ファイルへ分けた処理も、すべて同じFunction AppのPythonプロセスで実行されます。
+## 配信の順序
 
-```text
-毎朝8時のタイマー
-  → Azureの設定・マネージドID・Blob保存先を準備
-  → 登録RSSを取得して記事へ変換
-  → 開始日時と送信履歴で対象を選ぶ
-  → 必要な記事を日本語に翻訳
-  → Slack・LINEへ送信し、宛先ごとに成功を保存
-  → Slackへ処理結果を通知
+記事ごとに翻訳・Slack投稿を行い、最後にLINE分をまとめます。すべて直列で実行します。
+
+![ファイルと処理の対応](images/processing.png)
+
+<details>
+<summary>図のソース（Mermaid）</summary>
+
+```mermaid
+flowchart TD
+    start["① 起動・認証<br/>function_app.py"] --> state["② 排他取得・状態読込<br/>state_store.py"]
+    state --> collect["③ RSS取得・選別・保存<br/>core.py / _collect"]
+    collect --> ready{"次の記事を処理できる？"}
+    ready -->|はい| prepare["④ 翻訳判断・訳文保存<br/>core.py / translation.py"]
+    prepare --> slack["⑤ Slack投稿・成功保存<br/>slack.py"]
+    slack --> ready
+    prepare -. "受付待ち・時間不足" .-> line
+    ready -->|いいえ| line["⑥ LINEまとめ送信・成功保存<br/>line.py"]
+    collect -. "保存済みのLINE待ちも引き継ぐ" .-> line
+    line --> result["⑦ 残件保存・結果通知<br/>core.py / slack.py"]
 ```
 
-## ファイルを分けた理由
+</details>
 
-| ファイル（app/配下） | 役割と、ここに置く理由 |
+Slack成功済みの記事は再投稿しません。LINEを使わない設定では、LINEの処理を省きます。
+
+## 途中から再開する例
+
+![Slack成功・LINE失敗からの再開](images/retry.png)
+
+<details>
+<summary>図のソース（Mermaid）</summary>
+
+```mermaid
+flowchart TD
+    a["20:00<br/>記事Aを翻訳・訳文保存"] --> b["Slack成功・記録保存"]
+    b --> c["LINE失敗<br/>記事Aと訳文をpendingに残す"]
+    c --> d["翌08:00<br/>保存した記事Aを読む"]
+    d --> e["翻訳とSlack投稿は省略<br/>LINEだけ再試行"]
+    e --> f{"受付確認？"}
+    f -->|はい| g["成功を保存<br/>記事・訳文を削除、URLは保持"]
+    f -->|いいえ| h["保留を継続・Slackへ状況通知"]
+```
+
+</details>
+
+翌朝の配信完了を保証するものではありません。残り時間、LINEの枠、通信状況によって再び持ち越します。保存済みのLINE待ちは、新着の翻訳が受付待ちでも送信候補に残します。
+
+## 主な処理パターン
+
+| 条件 | 動作 |
 |---|---|
-| `function_app.py` | Azureの入口。環境変数・認証・Blobの排他を用意し、配信本体へ渡す。 |
-| `notifier/core.py` | 配信の順序と判断。通信や保存の関数を引数で受け取るため、Azureなしでも判断を検証できる。 |
-| `notifier/models.py` | 記事・送信履歴・配信結果の項目を定義する。複数の処理で同じ意味のデータを使う。 |
-| `notifier/feed_parser.py` | RSS/AtomのXMLを記事へ変換する。日付・HTML除去・URLの確認もここに集める。 |
-| `notifier/translation.py` | Foundryへの要求と応答の確認。モデルの仕様を配信順序から分離する。 |
-| `notifier/notifications/slack.py` | Slack用の見た目と送信。プレビューや結果通知はここで決める。 |
-| `notifier/notifications/line.py` | LINE用の本文と送信。記事だけを送り、処理結果は送らない。 |
-| `notifier/http_client.py` | 通信の待ち時間・応答サイズ・転送制限を共有する。 |
-| `notifier/state_store.py` | 同じ状態を、ローカルはJSON、AzureはBlobへ保存する。Azureでは同時実行を防ぐleaseを使う。 |
+| 対象記事0件 | Slackに「新しい記事はありません」。LINEには送らない |
+| 日本語を含むタイトル | 翻訳せず原文を配信 |
+| 保存済みの訳文あり | Foundryを呼ばず再利用 |
+| 月間翻訳枠に到達 | 原文を配信。翌月の自動再翻訳はしない |
+| 翻訳の受付制限・時間不足 | 記事を保存し、次回へ持ち越す |
+| その他の翻訳失敗 | 原文配信し、失敗をSlackへ通知 |
+| 一部RSS取得失敗 | ほかのRSSは処理を続け、失敗したRSSの確認時刻は進めない |
+| LINEの日次・月間枠不足 | LINE分を保存。Slackの配信は継続 |
+| LINEの結果不明が23時間以上 | 対象記事だけ自動再送を保留し、警告。新着の配信は継続 |
 
-`__init__.py` はPythonのパッケージを示すファイルなので、空でも役割があります。
+## 保存する情報と設計上の工夫
 
-`local_check.py` と `notifier/__main__.py` はローカル確認用です。`.funcignore` でAzureへの配置から除外しています。
-
-## 記事と送信履歴
-
-`feeds.json` は取得元RSSの一覧です。`state.json` は取得元の登録には使わず、送信対象の判断と翻訳枠の管理に使います。
-
-| 状態の項目 | 意味 |
+| 保存する情報 | 目的 |
 |---|---|
-| `month` | 翻訳枠を管理する月。 |
-| `translation_attempts` | 今月予約した翻訳の呼び出し回数。APIを呼ぶ前に保存し、失敗時も戻さない。 |
-| `delivered_urls` | 次回のSlack配信から除外するURL。 |
-| `line_delivered_urls` | 次回のLINE配信から除外するURL。LINE初回有効化時には既存Slack履歴を引き継ぎ、過去分の一括送信を避ける。 |
+| 宛先ごとの配信済みURL | 片方だけ失敗しても、成功した宛先を再送しない |
+| `pending`：未完了の記事・訳文 | 再開時の再翻訳を避ける。完了後は記事内容・訳文を削除 |
+| RSSごとの確認時刻 | 初回の過去記事大量配信を避け、次回は前回以降を重ねて確認 |
+| 翻訳回数・LINE送信予約 | 再実行でも枠をリセットしない |
+| LINEの再試行キー | 応答消失時に同じ送信を重複受付させない |
 
-LINE履歴には導入時に引き継いだ記事も含まれるため、この一覧だけで実際のLINE受信を証明することはできません。送信処理の成功もAPI受付までの確認であり、端末の受信・既読とは別です。
+記事分析用の履歴・検索DBは作りません。配信済みURLは重複防止用に保持します。
 
-Slackだけ成功した場合はその成功を保存し、次回はLINEだけを再試行します。送信受付直後に通信や保存が途切れた場合は、再送時に重複する可能性が残ります。
+## 保証しないこと
 
-## 新着なし・失敗・上限の違い
-
-- 登録RSSは最大9サイト。記事の配信は1回最大10件で、翻訳は月30回まで。
-- `DELIVERY_START_AT` は固定の配信開始日時。毎日の開始時刻ではない。
-- 全RSSを確認でき、対象記事がなければ「新しい記事はありません」と通知する。
-- 一部のRSSが確認できなければ、その事実を通知する。全サイトに新着がないとは断定しない。
-- 翻訳失敗や翻訳上限では原文を配信する。失敗と上限を分けて記録する。
-- 正常時のサイト数・宛先別件数はログに記録し、Slackの結果通知には並べない。
-
-## 開発用の生成物
-
-`__pycache__`、`.pytest_cache`、`.ruff_cache`、`*.egg-info` は開発ツールの生成物です。ソースコードではなく、Git・Azureへの配置から除外し、VS Codeでも非表示にしています。`.venv` はローカルの実行環境です。
-
-CIはGitに登録されたアプリファイルだけをまとめ、配置時に `.funcignore` も適用します。Azure用の依存ライブラリは `app/requirements.txt`、開発用は `app/pyproject.toml` で管理します。
-
-## Azure側の責任範囲
-
-アプリ自身が動いている範囲で、取得・翻訳・記事送信の一部失敗をSlackへ通知します。Function全体が起動しない場合やSlack自体の障害は、この通知だけでは検知できません。毎朝08:45のLogic Appsが完了ログの有無を確認し、完了未確認または検索失敗をSlackへ通知します。Logic Apps・Key Vault・Slack自体の障害時に通知できない限界があります。
+- Slack受付直後・成功記録保存前の強制終了では、重複投稿の可能性があります。
+- API受付は端末への到着・既読の証明ではありません。リンクのプレビューもサイトに依存します。
+- 保存前に終了し、次回までにRSSから消えた記事は復元できません。
+- 翻訳は応答形式を検証しますが、内容の正確さを完全には判定しません。
+- 配信済みURLは自動削除しないため、状態ファイルは長期的に増えます。
