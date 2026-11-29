@@ -1,11 +1,12 @@
-"""収集から配信・既読保存までの順序を管理する。外部SDKには依存しない。"""
+"""RSS収集→翻訳→宛先別送信。時間切れでは未送信だけを保存して再開する。"""
 
+import logging
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
-from typing import Literal
+from datetime import UTC, datetime, timedelta
 
-from .feed_parser import has_japanese, parse_feed
-from .models import Article, DeliveryState, Digest
+from .feed_parser import has_japanese, parse_feed, parse_timestamp
+from .models import Article, DeliveryState, Digest, PendingArticle
+from .translation import TranslationDeferred
 
 FetchFeed = Callable[[str], bytes]
 TranslateArticle = Callable[[Article], Article]
@@ -13,54 +14,83 @@ SendDigest = Callable[[Digest], None]
 SaveState = Callable[[DeliveryState], None]
 
 
-def _collect_articles(
-    feeds: Sequence[str], fetch: FetchFeed, delivered_urls: set[str]
-) -> tuple[list[Article], list[str], int]:
-    articles: list[Article] = []
-    notices: list[str] = []
-    known_urls = set(delivered_urls)
-    failed_feeds = 0
-
-    for index, feed_url in enumerate(feeds, start=1):
+def _collect(
+    feeds, fetch, state, save, now, start_at, incremental, lookback_hours, notices, has_time
+):
+    """取得成功したRSSだけ確認時刻を進める。送信前に未送信記事を保存する。"""
+    failed = undated = 0
+    known = state.delivered_urls
+    if state.line_delivered_urls is not None:
+        known = known & state.line_delivered_urls
+    for index, source in enumerate(feeds, 1):
+        if not has_time():
+            notices.append("RSS確認は残り時間不足のため次回へ引き継ぎます。")
+            return failed, undated, True
         try:
-            entries = parse_feed(fetch(feed_url))
+            entries = parse_feed(fetch(source))
         except Exception:
-            # 配信元ごとに失敗を分離し、例外に含まれ得る秘密情報は通知しません。
-            failed_feeds += 1
+            failed += 1
             notices.append(f"RSS取得失敗: feed-{index}")
             continue
-
+        cutoff = start_at
+        if incremental:
+            # 初回・旧版からの切替で過去分を大量再送しない。確認時刻に重複期間を設ける。
+            cursor = (
+                parse_timestamp(state.feed_cursors[source]) if source in state.feed_cursors else now
+            )
+            cutoff = cursor - timedelta(hours=lookback_hours)
+            if start_at:
+                cutoff = max(cutoff, start_at)
         for article in entries:
-            if article.url not in known_urls:
-                articles.append(article)
-                known_urls.add(article.url)
+            if article.url in known or article.url in state.pending:
+                continue
+            if cutoff is not None:
+                if article.published_at is None:
+                    undated += 1
+                    continue
+                if not cutoff <= article.published_at <= now:
+                    continue
+            state.pending[article.url] = PendingArticle(article, source)
+            logging.info(
+                "Azure news article collected: source=%s url=%s published=%s",
+                source,
+                article.url,
+                article.published_at,
+            )
+        if incremental:
+            state.feed_cursors[source] = now.isoformat()
+        save(state)
+    return failed, undated, False
 
-    return articles, notices, failed_feeds
 
-
-def _translate_or_original(
-    article: Article,
-    translate: TranslateArticle,
-    state: DeliveryState,
-    save_state: SaveState,
-    monthly_limit: int,
-) -> tuple[Article, Literal["failed", "limited"] | None]:
-    # 記事と結果区分を返します。通知文を変えても失敗件数の集計が壊れない形です。
+def _prepare(item, translate, state, save, monthly_limit):
+    """翻訳回数はAPIの前、結果は送信の前に保存。次回は同じ翻訳を再利用する。"""
+    if item.translated is not None:
+        return item.translated, item.translation_status
+    article = item.article
+    status = None
     if has_japanese(article.title):
-        return article, None
-    if state.translation_attempts >= monthly_limit:
-        return article, "limited"
+        translated = article
+    elif state.translation_attempts >= monthly_limit:
+        translated, status = article, "limited"
+    else:
+        state.translation_attempts += 1
+        save(state)
+        try:
+            translated = translate(article)
+            if not isinstance(translated, Article) or translated.url != article.url:
+                raise ValueError("Translator changed article identity")
+        except TranslationDeferred:
+            raise
+        except Exception:
+            translated, status = article, "failed"
+    item.translated, item.translation_status = translated, status
+    save(state)
+    return translated, status
 
-    # API呼び出し前に枠を予約保存します。保存失敗時は翻訳せず処理を停止します。
-    state.translation_attempts += 1
-    save_state(state)
-    try:
-        translated = translate(article)
-        if not isinstance(translated, Article) or translated.url != article.url:
-            raise ValueError("Translator changed article identity")
-        return translated, None
-    except Exception:
-        return article, "failed"
+
+def _done(url, state, line_enabled):
+    return url in state.delivered_urls and (not line_enabled or url in state.line_delivered_urls)
 
 
 def run(
@@ -72,121 +102,173 @@ def run(
     month: str,
     save_state: SaveState,
     *,
-    daily_limit: int = 10,
-    monthly_limit: int = 30,
+    daily_limit: int | None = None,
+    monthly_limit: int = 300,
     start_at: datetime | None = None,
     now: datetime | None = None,
     send_line: SendDigest | None = None,
+    send_line_batch: Callable | None = None,
+    has_time: Callable[[], bool] = lambda: True,
+    can_send_line: Callable[[], bool] | None = None,
+    collect_since_last_run: bool = False,
+    lookback_hours: int = 24,
 ) -> Digest:
-    """日次配信の本体。ここを上から読むと通常処理の順序を追えます。
-
-    設定確認 → RSS収集 → 新着・未送信を選択 → 翻訳 → 各宛先へ送信・保存 → 結果通知。
-    Azure認証やBlobの排他は、呼び出し元のfunction_app.pyが用意します。
-    """
-    if not 1 <= len(feeds) <= 9:
-        raise ValueError("Configure between one and nine feeds")
-    if not 1 <= daily_limit <= 10 or not 0 <= monthly_limit <= 30:
-        raise ValueError("Limits exceed the supported range")
-
-    if state.month != month:
-        state.month = month
-        state.translation_attempts = 0
-
+    """daily_limitはローカル検証用。Azureでは固定件数ではなく実行時間で区切る。"""
+    if not 1 <= len(feeds) <= 50:
+        raise ValueError("Configure between one and fifty feeds")
+    if daily_limit is not None and (type(daily_limit) is not int or daily_limit < 1):
+        raise ValueError("Article limit must be positive")
+    if type(monthly_limit) is not int or not 0 <= monthly_limit <= 1_000_000:
+        raise ValueError("Invalid translation limit")
     if start_at is not None and start_at.utcoffset() is None:
         raise ValueError("start_at must have a timezone")
     now = now or datetime.now(UTC)
     if now.utcoffset() is None:
         raise ValueError("now must have a timezone")
-
-    if send_line is not None and state.line_delivered_urls is None:
-        # LINEの初回追加で過去のSlack配信記事をまとめて再送しないよう引き継ぎます。
+    if state.month != month:
+        state.month, state.translation_attempts = month, 0
+    line_enabled = send_line is not None or send_line_batch is not None
+    can_send_line = can_send_line or has_time
+    if line_enabled and state.line_delivered_urls is None:
+        # LINEを追加しただけで過去のSlack記事を再送しない。
         state.line_delivered_urls = set(state.delivered_urls)
         save_state(state)
-    delivered_urls = state.delivered_urls
-    if send_line is not None:
-        delivered_urls = state.delivered_urls & state.line_delivered_urls
-    # 収集と選別: サイトから記事を取り、開始日時と送信履歴で対象を絞ります。
-    candidates, notices, failed_feeds = _collect_articles(feeds, fetch, delivered_urls)
-    skipped_undated = 0
-    if start_at is not None:
-        skipped_undated = sum(article.published_at is None for article in candidates)
-        candidates = [
-            article
-            for article in candidates
-            if article.published_at is not None and start_at <= article.published_at <= now
-        ]
-        # 登録順で最初のRSSが枠を独占しないよう、全配信元を公開日時順に並べます。
-        candidates.sort(key=lambda article: article.published_at)
-    selected = candidates[:daily_limit]
-    remaining = len(candidates) - len(selected)
-    if remaining:
-        notices.append(f"件数上限: 未配信{remaining}件（次回のRSSに残っていれば再取得）")
-    if skipped_undated:
-        notices.append(f"日時不明: {skipped_undated}件を除外")
 
-    delivered: list[Article] = []
-    translation_failures = 0
+    # 無効にしたRSSの未送信記事も対象外にする。
+    state.pending = {u: p for u, p in state.pending.items() if p.source in feeds}
+    if state.line_inflight and (
+        not line_enabled
+        or any(a["url"] not in state.pending for a in state.line_inflight["articles"])
+    ):
+        state.line_inflight = None
+    notices = []
+    failed_feeds, skipped_undated, collection_deferred = _collect(
+        feeds,
+        fetch,
+        state,
+        save_state,
+        now,
+        start_at,
+        collect_since_last_run,
+        lookback_hours,
+        notices,
+        has_time,
+    )
+    selected = sorted(
+        state.pending.values(),
+        key=lambda p: p.article.published_at or datetime.min.replace(tzinfo=UTC),
+        reverse=True,
+    )
+    if daily_limit is not None:
+        selected = selected[:daily_limit]
+    delivered, line_ready = {}, []
+    translation_failures = sent_slack = sent_line = 0
     translation_limited = False
-    sent_slack = 0
-    sent_line = 0
-    send_errors: list[Exception] = []
+    deferred = collection_deferred
+    errors = []
 
-    def result(*, delivery_failures: int = 0) -> Digest:
-        return Digest(
-            tuple(delivered),
-            tuple(dict.fromkeys(notices)),
-            failed_feeds,
-            len(feeds),
-            translation_failures=translation_failures,
-            remaining=remaining,
-            skipped_undated=skipped_undated,
-            translation_limited=translation_limited,
-            delivery_failures=delivery_failures,
-            is_summary=True,
-            sent_slack=sent_slack,
-            sent_line=sent_line,
-            line_enabled=send_line is not None,
-        )
-
-    # 記事ごとの処理: 翻訳は共通で行い、配信と保存は宛先ごとに行います。
-    for article in selected:
-        translated, translation_status = _translate_or_original(
-            article, translate, state, save_state, monthly_limit
-        )
-        if translation_status == "failed":
+    # 新しい記事から処理し、送信先ごとに成功を確定する。
+    for item in selected:
+        url = item.article.url
+        if _done(url, state, line_enabled):
+            state.pending.pop(url, None)
+            continue
+        if not has_time():
+            deferred = True
+            break
+        try:
+            article, status = _prepare(item, translate, state, save_state, monthly_limit)
+        except TranslationDeferred:
+            notices.append("翻訳の受付待ち: 未送信記事は次回へ引き継ぎます。")
+            deferred = True
+            break
+        if status == "failed":
             translation_failures += 1
             notices.append("翻訳失敗: 原文を配信")
-        elif translation_status == "limited":
+        elif status == "limited":
             translation_limited = True
             notices.append("月間翻訳上限: 原文を配信")
-        # 送信先ごとに成功を保存します。片方の失敗でも、もう片方は配信を続けます。
-        destinations = [("Slack", send, state.delivered_urls)]
-        if send_line is not None:
-            destinations.append(("LINE", send_line, state.line_delivered_urls))
-        for name, notify, successful_urls in destinations:
-            if article.url in successful_urls:
-                continue
+        if not has_time():
+            deferred = True
+            break
+        if url not in state.delivered_urls:
             try:
-                notify(Digest((translated,)))
+                send(Digest((article,)))
             except Exception as error:
-                send_errors.append(error)
-                notices.append(f"{name}送信失敗: 未送信の記事は次回再試行")
-                continue
-            successful_urls.add(article.url)
-            save_state(state)
-            if name == "Slack":
-                sent_slack += 1
+                errors.append(error)
+                notices.append("Slack送信失敗: 未送信の記事は次回再試行")
             else:
-                sent_line += 1
-        if article.url in state.delivered_urls or (
-            send_line is not None and article.url in state.line_delivered_urls
-        ):
-            delivered.append(translated)
+                state.delivered_urls.add(url)
+                sent_slack += 1
+                delivered[url] = article
+                logging.info(
+                    "Azure news article sent: destination=Slack source=%s url=%s", item.source, url
+                )
+                save_state(state)
+        if line_enabled and url not in state.line_delivered_urls:
+            if send_line_batch is not None:
+                line_ready.append(article)
+            else:
+                try:
+                    send_line(Digest((article,)))
+                except Exception as error:
+                    errors.append(error)
+                    notices.append("LINE送信失敗: 未送信の記事は次回再試行")
+                else:
+                    state.line_delivered_urls.add(url)
+                    sent_line += 1
+                    delivered[url] = article
+                    save_state(state)
+        if _done(url, state, line_enabled):
+            # 配信済みの記事内容は削除。分析用履歴は作らない。
+            state.pending.pop(url, None)
+            save_state(state)
 
-    # 利用者向けの結果はSlackへ1回だけ。詳細件数は呼び出し元でログに残します。
-    digest = result(delivery_failures=len(send_errors))
-    send(digest)
+    # LINEはまとめて送信し、リクエスト単位で成功を保存する。
+    if line_ready and can_send_line():
+        line_before = set(state.line_delivered_urls)
+        try:
+            outcome = send_line_batch(Digest(tuple(line_ready)))
+            if outcome.notice:
+                notices.append(outcome.notice)
+        except Exception as error:
+            errors.append(error)
+            notices.append("LINE送信失敗: 未送信の記事は次回再試行")
+        # 途中のバッチだけ成功した場合も、保存済みの成功URLから実績を集計する。
+        line_new = state.line_delivered_urls - line_before
+        sent_line = len(line_new)
+        for url in line_new:
+            item = state.pending.get(url)
+            if item is not None:
+                delivered[url] = item.translated or item.article
+    elif line_ready:
+        deferred = True
+    state.pending = {u: p for u, p in state.pending.items() if not _done(u, state, line_enabled)}
+    remaining = len(state.pending)
+    if remaining:
+        notices.append(f"未配信{remaining}件: 保存済みの未送信記事を次回へ引き継ぎます。")
+    if skipped_undated:
+        notices.append(f"日時不明: {skipped_undated}件を除外")
     save_state(state)
-    if send_errors:
-        raise send_errors[0]
+    digest = Digest(
+        tuple(delivered.values()),
+        tuple(dict.fromkeys(notices)),
+        failed_feeds,
+        len(feeds),
+        translation_failures=translation_failures,
+        remaining=remaining,
+        skipped_undated=skipped_undated,
+        translation_limited=translation_limited,
+        delivery_failures=len(errors),
+        is_summary=True,
+        sent_slack=sent_slack,
+        sent_line=sent_line,
+        line_enabled=line_enabled,
+        deferred=deferred,
+        translation_attempts=state.translation_attempts,
+        translation_limit=monthly_limit,
+    )
+    send(digest)
+    if errors:
+        raise errors[0]
     return digest

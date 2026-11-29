@@ -1,35 +1,173 @@
-"""LINE Messaging APIへ記事だけを送る。配信結果・失敗通知はSlackが担当する。"""
+"""LINEは記事を箇条書きでまとめる。日次6送信とアカウント全体の月間枠を守る。"""
 
 import json
+import logging
 import re
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from urllib.error import HTTPError
 
-from ..http_client import HttpClient
-from ..models import Digest
+from ..state_store import _article_data, _read_article
+
+JST = timezone(timedelta(hours=9))
+PUSH_URL = "https://api.line.me/v2/bot/message/push"
+QUOTA_URL = "https://api.line.me/v2/bot/message/quota"
+
+
+@dataclass(frozen=True)
+class LineResult:
+    sent: int
+    notice: str | None = None
+
+
+def _units(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _messages(articles, *, test=False):
+    """記事の途中で切らず、1メッセージ5000文字以内にまとめる。本文は従来と同じ。"""
+    heading = "【動作確認｜実RSS記事】" if test else "【Azure Functions｜RSS配信】"
+    text = heading
+    messages, included = [], []
+    for article in articles:
+        block = f"\n\n■ {article.title[:200]}\n"
+        if article.summary:
+            block += f"・{article.summary[:180]}\n"
+        block += article.url
+        if _units(text + block) > 5000:
+            messages.append({"type": "text", "text": text})
+            if len(messages) == 5:
+                return messages, included
+            text = heading
+        if _units(text + block) > 5000:
+            raise ValueError("Article is too long for LINE")
+        text += block
+        included.append(article)
+    if included:
+        messages.append({"type": "text", "text": text})
+    return messages, included
 
 
 class LineNotifier:
-    def __init__(self, access_token: str, recipient_id: str, http: HttpClient) -> None:
+    def __init__(self, access_token, recipient_id, http, *, daily_limit=6):
         if not access_token.strip() or not re.fullmatch(r"[UCR][0-9a-fA-F]{32}", recipient_id):
             raise ValueError("LINE token and recipient ID are required")
-        self._token = access_token
-        self._recipient = recipient_id
-        self._http = http
+        if not 1 <= daily_limit <= 6:
+            raise ValueError("LINE daily request limit must be between 1 and 6")
+        self._token, self._recipient, self._http = access_token, recipient_id, http
+        self._daily_limit = daily_limit
 
-    def send(self, digest: Digest) -> None:
-        """記事だけを送信する。API受付と端末での受信確認は別に扱う。"""
-        if digest.is_summary or not digest.articles:
-            return
-        if len(digest.articles) != 1:
-            raise ValueError("Send one article per LINE message")
-        article = digest.articles[0]
-        source = (
-            "【動作確認｜実RSS記事】" if digest.test_message else "【Azure Functions｜RSS配信】"
-        )
-        text = f"{source}\n{article.title[:200]}\n{article.summary[:180]}\n{article.url}"
-        response = self._http.post_json(
-            "https://api.line.me/v2/bot/message/push",
-            {"to": self._recipient, "messages": [{"type": "text", "text": text}]},
-            {"Authorization": "Bearer " + self._token},
-        )
+    @property
+    def _headers(self):
+        return {"Authorization": "Bearer " + self._token}
+
+    def _post(self, messages, retry_key):
+        try:
+            response = self._http.post_json(
+                PUSH_URL,
+                {"to": self._recipient, "messages": messages},
+                {**self._headers, "X-Line-Retry-Key": retry_key},
+            )
+        except HTTPError as error:
+            # 応答だけ失われた前回リクエストが受付済みなら、409を成功として確定する。
+            if error.code == 409 and error.headers.get("x-line-accepted-request-id"):
+                return
+            raise
         if not isinstance(json.loads(response), dict):
             raise RuntimeError("Unexpected LINE response")
+
+    def send(self, digest):
+        """既存の手動プレビュー用。通常配信は残数確認付きsend_manyを使う。"""
+        if digest.is_summary or not digest.articles:
+            return
+        messages, articles = _messages(digest.articles, test=digest.test_message)
+        if len(articles) != len(digest.articles):
+            raise ValueError("Preview exceeds one LINE request")
+        self._post(messages, str(uuid.uuid4()))
+
+    def send_many(self, digest, state, save, *, now=None, has_time=lambda: True):
+        if digest.is_summary or not digest.articles:
+            return LineResult(0)
+        now = now or datetime.now(JST)
+        day, month = now.astimezone(JST).strftime("%Y-%m-%d"), now.astimezone(JST).strftime("%Y-%m")
+        if state.line_day != day:
+            state.line_day, state.line_requests_today = day, 0
+        if state.line_month != month:
+            state.line_month, state.line_month_used = month, 0
+        if state.line_delivered_urls is None:
+            state.line_delivered_urls = set()
+
+        # 月間枠は同じ公式アカウントの他の配信も含む。取得失敗では送信しない。
+        quota = json.loads(self._http.get(QUOTA_URL, self._headers))
+        usage = json.loads(self._http.get(QUOTA_URL + "/consumption", self._headers))
+        used = usage.get("totalUsage")
+        if type(used) is not int or used < 0 or quota.get("type") not in ("limited", "none"):
+            raise ValueError("Invalid LINE quota response")
+        limit = quota.get("value") if quota["type"] == "limited" else None
+        if limit is not None and (type(limit) is not int or limit < 0):
+            raise ValueError("Invalid LINE monthly limit")
+        # APIの反映遅延中も、このアプリが予約した回数を小さく戻さない。
+        state.line_month_used = max(state.line_month_used, used)
+        save(state)
+        sent = 0
+        while has_time():
+            remaining = [a for a in digest.articles if a.url not in state.line_delivered_urls]
+            if not remaining:
+                return LineResult(sent)
+            inflight = state.line_inflight
+            if inflight is not None:
+                articles = [_read_article(a) for a in inflight["articles"]]
+                if inflight["recipient"] != self._recipient:
+                    state.line_inflight = None
+                    save(state)
+                    continue
+                # 前回の受付結果が不明なバッチを先に確定する。
+                # 新着の追加で今回の選択順が変わっても、別キーで再送してはいけない。
+                created = datetime.fromisoformat(inflight["created_at"])
+                if now - created >= timedelta(hours=23):
+                    return LineResult(
+                        sent, "LINE送信結果が未確定です。重複防止のため再送を保留しました。"
+                    )
+                # 日・月をまたいだ再試行も、新しい期間の送信枠を予約する。
+                # 前回受付済みだった場合は保守的に多く数えるが、上限超過を優先して防ぐ。
+                if (
+                    inflight.get("reserved_day", created.astimezone(JST).strftime("%Y-%m-%d"))
+                    != day
+                ):
+                    if state.line_requests_today >= self._daily_limit:
+                        return LineResult(sent, "LINEの日次送信枠に達しました。再送は保留します。")
+                    state.line_requests_today += 1
+                    inflight["reserved_day"] = day
+                    if created.astimezone(JST).strftime("%Y-%m") != month:
+                        state.line_month_used += 1
+                    save(state)
+                messages, _ = _messages(articles)
+            else:
+                if state.line_requests_today >= self._daily_limit:
+                    return LineResult(
+                        sent, "LINEの日次送信枠に達しました。未送信記事は次回へ引き継ぎます。"
+                    )
+                if limit is not None and state.line_month_used >= limit:
+                    return LineResult(sent, "LINEの月間送信枠がありません。Slack配信は継続します。")
+                messages, articles = _messages(remaining)
+                inflight = {
+                    "key": str(uuid.uuid4()),
+                    "created_at": now.isoformat(),
+                    "reserved_day": day,
+                    "recipient": self._recipient,
+                    "articles": [_article_data(a) for a in articles],
+                }
+                state.line_inflight = inflight
+                state.line_requests_today += 1
+                state.line_month_used += 1
+                # 送信前に予約保存。同じキーで再開し、応答消失時の二重投稿を防ぐ。
+                save(state)
+            self._post(messages, inflight["key"])
+            for article in articles:
+                state.line_delivered_urls.add(article.url)
+                logging.info("Azure news article sent: destination=LINE url=%s", article.url)
+            state.line_inflight = None
+            sent += len(articles)
+            save(state)
+        return LineResult(sent, "LINE送信は残り時間不足のため次回へ引き継ぎます。")

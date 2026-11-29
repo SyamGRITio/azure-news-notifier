@@ -8,12 +8,12 @@ from notifier.models import DeliveryState, Digest
 from notifier.state_store import AlreadyRunningError, LeaseLostError
 
 
-def test_timer_is_daily_and_disabled_at_startup():
+def test_timer_is_twice_daily_and_disabled_at_startup():
     functions = function_app.app.get_functions()
     assert len(functions) == 1
     binding = json.loads(functions[0].get_function_json())["bindings"][0]
     assert binding["type"] == "timerTrigger"
-    assert binding["schedule"] == "0 0 23 * * *"
+    assert binding["schedule"] == "0 0 11,23 * * *"
     assert binding["runOnStartup"] is False
     assert binding["useMonitor"] is True
 
@@ -89,8 +89,10 @@ def test_azure_wiring_uses_identity_blob_and_checks_lock_before_send(monkeypatch
                 raise LeaseLostError("lost")
 
     class Translator:
-        def __init__(self, endpoint, deployment, token, http):
+        def __init__(self, endpoint, deployment, token, http, **limits):
             assert token() == "fake-token"
+            assert limits["requests_per_minute"] == 20
+            assert limits["tokens_per_minute"] == 20000
 
         def translate(self, article):
             return article
@@ -102,9 +104,11 @@ def test_azure_wiring_uses_identity_blob_and_checks_lock_before_send(monkeypatch
         def send(self, digest):
             events.append("send")
 
-    def workflow(feeds, fetch, translate, send, state, month, save, *, start_at, send_line=None):
+    def workflow(feeds, fetch, translate, send, state, month, save, *, start_at, **controls):
         assert start_at.isoformat() == "2026-11-15T15:00:00+00:00"
         assert len(feeds) == 9
+        assert controls["monthly_limit"] == 300
+        assert controls["collect_since_last_run"] is True
         send(Digest((), is_summary=True))
         save(state)
         return Digest((), is_summary=True)

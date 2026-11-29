@@ -65,7 +65,12 @@ def test_incomplete_translation_is_rejected():
     http = FakeHttp()
     http.finish_reason = "length"
     translator = FoundryTranslator(
-        "https://example.openai.azure.com", "gpt-5-nano", lambda: "x", http
+        "https://example.openai.azure.com",
+        "gpt-5-nano",
+        lambda: "x",
+        http,
+        requests_per_minute=1,
+        tokens_per_minute=1000,
     )
     with pytest.raises(ValueError):
         translator.translate(Article("A", "B", "https://example.com"))
@@ -78,12 +83,17 @@ def test_translation_spacing_without_waiting(monkeypatch):
     monkeypatch.setattr("notifier.translation.time.monotonic", lambda: next(clock))
     monkeypatch.setattr("notifier.translation.time.sleep", sleeps.append)
     translator = FoundryTranslator(
-        "https://example.openai.azure.com", "gpt-5-nano", lambda: "x", http
+        "https://example.openai.azure.com",
+        "gpt-5-nano",
+        lambda: "x",
+        http,
+        requests_per_minute=1,
+        tokens_per_minute=1000,
     )
     article = Article("A", "B", "https://example.com")
     translator.translate(article)
     translator.translate(article)
-    assert sleeps == [51.0]
+    assert sleeps == pytest.approx([50.1])
 
 
 def test_slack_keeps_long_links_and_untrusted_text_in_separate_blocks():
@@ -335,7 +345,8 @@ def test_line_sends_article_with_recipient_and_does_not_send_summary():
     assert len(http.calls) == 1
     assert http.calls[0][1]["to"] == "U" + "0" * 32
     assert article.url in http.calls[0][1]["messages"][0]["text"]
-    assert http.calls[0][2] == {"Authorization": "Bearer fake-token"}
+    assert http.calls[0][2]["Authorization"] == "Bearer fake-token"
+    assert "X-Line-Retry-Key" in http.calls[0][2]
 
 
 def test_partial_collection_failure_is_not_reported_as_no_new_articles():

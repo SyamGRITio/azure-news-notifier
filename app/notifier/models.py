@@ -14,6 +14,16 @@ class Article:
 
 
 @dataclass
+class PendingArticle:
+    """配信完了までだけ保持する記事。分析用の履歴ではありません。"""
+
+    article: Article
+    source: str
+    translated: Article | None = None
+    translation_status: str | None = None
+
+
+@dataclass
 class DeliveryState:
     month: str = ""
     translation_attempts: int = 0
@@ -21,6 +31,13 @@ class DeliveryState:
     # 端末での受信・既読の記録ではありません。
     delivered_urls: set[str] = field(default_factory=set)
     line_delivered_urls: set[str] | None = None
+    pending: dict[str, PendingArticle] = field(default_factory=dict)
+    feed_cursors: dict[str, str] = field(default_factory=dict)
+    line_day: str = ""
+    line_requests_today: int = 0
+    line_month: str = ""
+    line_month_used: int = 0
+    line_inflight: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -39,6 +56,9 @@ class Digest:
     sent_slack: int = 0
     sent_line: int = 0
     line_enabled: bool = False
+    deferred: bool = False
+    translation_attempts: int = 0
+    translation_limit: int = 300
 
     @property
     def status(self) -> str:

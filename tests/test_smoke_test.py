@@ -63,7 +63,7 @@ def test_send_failure_does_not_mark_article_delivered():
 
 
 def test_month_limit_blocks_translation():
-    state = DeliveryState("2026-11", 30)
+    state = DeliveryState("2026-11", 300)
     with pytest.raises(SmokeTestError, match="上限"):
         run_smoke_test(
             ["feed"],

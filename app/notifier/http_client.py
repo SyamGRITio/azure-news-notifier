@@ -38,8 +38,8 @@ def validate_https_url(url: str, *, host_suffix: str | None = None) -> None:
 
 
 class HttpClient:
-    def get(self, url: str) -> bytes:
-        return self._request(url)
+    def get(self, url: str, headers: dict[str, str] | None = None) -> bytes:
+        return self._request(url, headers=headers)
 
     def post_json(
         self, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None

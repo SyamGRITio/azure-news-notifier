@@ -5,9 +5,36 @@ import os
 import re
 import threading
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
-from .models import DeliveryState
+from .feed_parser import is_article_url, parse_timestamp
+from .models import Article, DeliveryState, PendingArticle
+
+
+def _article_data(article: Article) -> dict:
+    return {
+        "title": article.title,
+        "summary": article.summary,
+        "url": article.url,
+        "published_at": article.published_at.isoformat() if article.published_at else None,
+    }
+
+
+def _read_article(value: dict) -> Article:
+    if (
+        not isinstance(value, dict)
+        or not all(isinstance(value.get(key), str) for key in ("title", "summary", "url"))
+        or not is_article_url(value["url"])
+    ):
+        raise ValueError("Invalid pending article")
+    published = value.get("published_at")
+    return Article(
+        value["title"],
+        value["summary"],
+        value["url"],
+        parse_timestamp(published) if published is not None else None,
+    )
 
 
 def _encode(state: DeliveryState) -> bytes:
@@ -18,6 +45,25 @@ def _encode(state: DeliveryState) -> bytes:
     }
     if state.line_delivered_urls is not None:
         data["line_delivered_urls"] = sorted(state.line_delivered_urls)
+    data.update(
+        {
+            "pending": {
+                url: {
+                    "article": _article_data(item.article),
+                    "source": item.source,
+                    "translated": _article_data(item.translated) if item.translated else None,
+                    "translation_status": item.translation_status,
+                }
+                for url, item in state.pending.items()
+            },
+            "feed_cursors": state.feed_cursors,
+            "line_day": state.line_day,
+            "line_requests_today": state.line_requests_today,
+            "line_month": state.line_month,
+            "line_month_used": state.line_month_used,
+            "line_inflight": state.line_inflight,
+        }
+    )
     return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
 
@@ -32,7 +78,7 @@ def _decode(data: bytes) -> DeliveryState:
         not isinstance(month, str)
         or (month != "" and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month))
         or type(attempts) is not int
-        or not 0 <= attempts <= 30
+        or not 0 <= attempts <= 1_000_000
         or not isinstance(urls, list)
         or not all(isinstance(url, str) for url in urls)
     ):
@@ -42,7 +88,51 @@ def _decode(data: bytes) -> DeliveryState:
         not isinstance(line_urls, list) or not all(isinstance(url, str) for url in line_urls)
     ):
         raise ValueError("Invalid LINE delivery state")
-    return DeliveryState(month, attempts, set(urls), None if line_urls is None else set(line_urls))
+    state = DeliveryState(month, attempts, set(urls), None if line_urls is None else set(line_urls))
+    pending, cursors = value.get("pending", {}), value.get("feed_cursors", {})
+    if not isinstance(pending, dict) or not isinstance(cursors, dict):
+        raise ValueError("Invalid delivery checkpoints")
+    for url, item in pending.items():
+        article = _read_article(item["article"])
+        translated = _read_article(item["translated"]) if item.get("translated") else None
+        if url != article.url or (translated and translated.url != url):
+            raise ValueError("Pending URL does not match article")
+        if not isinstance(item.get("source"), str):
+            raise ValueError("Invalid pending source")
+        status = item.get("translation_status")
+        if status not in (None, "failed", "limited"):
+            raise ValueError("Invalid translation status")
+        state.pending[url] = PendingArticle(article, item["source"], translated, status)
+    for url, cursor in cursors.items():
+        if not isinstance(url, str):
+            raise ValueError("Invalid feed cursor")
+        parse_timestamp(cursor)
+    state.feed_cursors = cursors
+    for field in ("line_requests_today", "line_month_used"):
+        count = value.get(field, 0)
+        if type(count) is not int or count < 0:
+            raise ValueError("Invalid LINE request count")
+        setattr(state, field, count)
+    for field, fmt in (("line_day", "%Y-%m-%d"), ("line_month", "%Y-%m")):
+        stamp = value.get(field, "")
+        if not isinstance(stamp, str):
+            raise ValueError("Invalid LINE accounting period")
+        if stamp:
+            datetime.strptime(stamp, fmt)
+        setattr(state, field, stamp)
+    inflight = value.get("line_inflight")
+    if inflight is not None:
+        if (
+            not isinstance(inflight, dict)
+            or not all(isinstance(inflight.get(k), str) for k in ("key", "created_at", "recipient"))
+            or not isinstance(inflight.get("articles"), list)
+        ):
+            raise ValueError("Invalid LINE checkpoint")
+        parse_timestamp(inflight["created_at"])
+        for article in inflight["articles"]:
+            _read_article(article)
+    state.line_inflight = inflight
+    return state
 
 
 class JsonStateStore:
@@ -130,7 +220,7 @@ class BlobStateStore:
 
         self._stop.clear()
         self._lost.clear()
-        # 翻訳の呼び出し間隔が61秒あるため、60秒のleaseを20秒ごとに更新します。
+        # 長い配信中も排他を維持します。バックグラウンド更新と送信直前の確認を併用します。
         worker = threading.Thread(target=self._keep_lease, daemon=True, name="blob-lease")
         worker.start()
         try:

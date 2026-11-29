@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -18,6 +19,7 @@ from notifier.http_client import HttpClient, RedirectBlockedError, ResponseTooLa
 from notifier.models import Article, DeliveryState, Digest
 from notifier.notifications.line import LineNotifier
 from notifier.notifications.slack import SlackNotifier
+from notifier.settings import load_settings
 from notifier.state_store import JsonStateStore
 from notifier.translation import FoundryTranslator
 
@@ -29,7 +31,7 @@ class ConfigurationError(ValueError):
 def load_local_environment(path: Path | None = None) -> None:
     path = path or Path(__file__).resolve().parent / ".env"
     load_dotenv(path, override=False, encoding="utf-8-sig")
-    required = ("FOUNDRY_ENDPOINT", "FOUNDRY_DEPLOYMENT", "SLACK_WEBHOOK_URL")
+    required = ("FOUNDRY_ENDPOINT", "SLACK_WEBHOOK_URL")
     missing = [name for name in required if not os.environ.get(name, "").strip()]
     if missing:
         raise ConfigurationError("app/.envに設定してください: " + ", ".join(missing))
@@ -119,8 +121,9 @@ def run_smoke_test(
     if state.month != month:
         state.month = month
         state.translation_attempts = 0
-    if state.translation_attempts >= 30:
-        raise SmokeTestError("月30回の翻訳上限に達しています。接続テストも同じ枠を使用します。")
+    monthly_limit = load_settings().monthly_limit
+    if state.translation_attempts >= monthly_limit:
+        raise SmokeTestError(f"月{monthly_limit}回の翻訳上限です。接続テストも同じ枠を使用します。")
 
     # 接続テストも実際に課金されるため、通常配信と同じ月間枠を使います。
     state.translation_attempts += 1
@@ -178,10 +181,12 @@ def _ignore_state(state: DeliveryState) -> None:
 
 def _load_feeds(feeds_path: Path) -> list[str]:
     feeds = json.loads(feeds_path.read_text(encoding="utf-8-sig"))
+    if isinstance(feeds, dict):
+        return list(load_settings(feeds_path).feeds)
     if not isinstance(feeds, list) or not all(isinstance(url, str) for url in feeds):
-        raise ValueError("feeds.json must be a list of URLs")
-    if not 1 <= len(feeds) <= 9:
-        raise ValueError("Configure between one and nine feeds")
+        raise ValueError("Use settings.json or a list of RSS URLs")
+    if not 1 <= len(feeds) <= 50:
+        raise ValueError("Configure between one and fifty feeds")
     return feeds
 
 
@@ -200,6 +205,8 @@ def _run_live(feeds_path: Path, state_path: Path, month: str, *, smoke_test: boo
     from azure.identity import DefaultAzureCredential
 
     load_local_environment()
+    settings = load_settings()
+    started = time.monotonic()
     feeds = _load_feeds(feeds_path)
 
     http = HttpClient()
@@ -214,9 +221,12 @@ def _run_live(feeds_path: Path, state_path: Path, month: str, *, smoke_test: boo
 
         translator = FoundryTranslator(
             os.environ["FOUNDRY_ENDPOINT"],
-            os.environ["FOUNDRY_DEPLOYMENT"],
+            settings.deployment,
             token_provider,
             http,
+            requests_per_minute=settings.requests_per_minute,
+            tokens_per_minute=settings.tokens_per_minute,
+            seconds_left=lambda: settings.run_seconds - (time.monotonic() - started),
         )
         if smoke_test:
             run_smoke_test(
@@ -227,6 +237,14 @@ def _run_live(feeds_path: Path, state_path: Path, month: str, *, smoke_test: boo
                 "Slackで内容を確認してください。"
             )
         else:
+            token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+            recipient = (settings.line_recipient or os.environ.get("LINE_RECIPIENT_ID", "")).strip()
+            line = (
+                LineNotifier(token, recipient, http, daily_limit=settings.line_daily_limit)
+                if token and recipient
+                else None
+            )
+            legacy_start = os.environ.get("DELIVERY_START_AT")
             run(
                 feeds,
                 http.get,
@@ -235,7 +253,21 @@ def _run_live(feeds_path: Path, state_path: Path, month: str, *, smoke_test: boo
                 state,
                 month,
                 store.save,
-                start_at=parse_timestamp(os.environ.get("DELIVERY_START_AT", "")),
+                start_at=parse_timestamp(legacy_start) if legacy_start is not None else None,
+                monthly_limit=settings.monthly_limit,
+                collect_since_last_run=True,
+                lookback_hours=settings.lookback_hours,
+                has_time=lambda: time.monotonic() - started < settings.run_seconds - 45,
+                send_line_batch=(
+                    lambda digest: line.send_many(
+                        digest,
+                        state,
+                        store.save,
+                        has_time=lambda: time.monotonic() - started < settings.run_seconds,
+                    )
+                )
+                if line
+                else None,
             )
             print("配信処理が完了しました。Slackで結果を確認してください。")
 
@@ -279,7 +311,7 @@ def main() -> int:
     modes.add_argument("--preview-test", action="store_true", help="実RSSの記事1件を送信する")
     parser.add_argument("--article-url", help="プレビュー確認する記事のURL")
     parser.add_argument(
-        "--feeds", type=Path, default=Path(__file__).resolve().parent / "feeds.json"
+        "--feeds", type=Path, default=Path(__file__).resolve().parent / "settings.json"
     )
     parser.add_argument("--state", type=Path, default=Path(".notifier-state.json"))
     args = parser.parse_args()

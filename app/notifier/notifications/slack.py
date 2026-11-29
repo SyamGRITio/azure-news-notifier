@@ -21,6 +21,8 @@ def build_payload(digest: Digest) -> dict[str, Any]:
                 if digest.articles
                 else "記事を配信できませんでした。"
             )
+        elif digest.deferred or digest.remaining:
+            message = "今回の処理を終了しました。未送信記事は次回へ引き継ぎます。"
         elif digest.articles:
             message = "配信処理が完了しました。"
         else:

@@ -63,7 +63,7 @@ def test_send_failure_leaves_articles_unread_and_keeps_translation_charge():
 
 
 def test_monthly_limit_sends_original_and_next_month_resets_counter():
-    state = DeliveryState(month="2026-11", translation_attempts=30)
+    state = DeliveryState(month="2026-11", translation_attempts=300)
 
     def unexpected_translation(article):
         pytest.fail("Translation must stop at monthly limit")
@@ -162,7 +162,7 @@ def test_failed_budget_checkpoint_stops_before_calling_translation():
 
 @pytest.mark.parametrize(
     "feeds,daily,monthly",
-    [([], 10, 30), (["x"] * 10, 10, 30), (["x"], 11, 30), (["x"], 10, 31)],
+    [([], 10, 300), (["x"] * 51, 10, 300), (["x"], 0, 300), (["x"], 10, -1)],
 )
 def test_reject_unsupported_limits(feeds, daily, monthly):
     with pytest.raises(ValueError):
@@ -238,7 +238,7 @@ def test_launch_boundary_unknown_dates_future_and_global_order():
         now=NOW,
         daily_limit=1,
     )
-    assert [a.url for a in result.articles] == ["https://example.com/boundary"]
+    assert [a.url for a in result.articles] == ["https://example.com/late"]
     assert result.skipped_undated == 1
     assert result.remaining == 1
     assert result.failed_feeds == 0
@@ -341,7 +341,7 @@ def test_monthly_cap_is_not_reported_as_failure():
         lambda _: xml,
         lambda a: pytest.fail("translation"),
         lambda d: None,
-        DeliveryState(month="2026-11", translation_attempts=30),
+        DeliveryState(month="2026-11", translation_attempts=300),
         "2026-11",
         lambda s: None,
         start_at=START,

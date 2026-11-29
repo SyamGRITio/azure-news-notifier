@@ -1,10 +1,9 @@
 """Azure側の起動口。認証・Blob保存を用意して、共通の配信処理へ渡す。"""
 
-import json
 import logging
 import os
+import time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from urllib.parse import urlsplit
 
 import azure.functions as func
@@ -16,6 +15,7 @@ from notifier.feed_parser import parse_timestamp
 from notifier.http_client import HttpClient, validate_https_url
 from notifier.notifications.line import LineNotifier
 from notifier.notifications.slack import SlackNotifier
+from notifier.settings import load_settings
 from notifier.state_store import AlreadyRunningError, BlobStateStore
 from notifier.translation import FoundryTranslator
 
@@ -26,11 +26,15 @@ JST = timezone(timedelta(hours=9))
 
 def run_azure():
     """Azure用の設定・認証・保存先を用意し、配信本体へ渡す。"""
-    # 開始日時の未設定で過去記事を大量配信しないよう、外部接続前に検証します。
-    start_at = parse_timestamp(os.environ.get("DELIVERY_START_AT", ""))
-    feeds = json.loads(Path(__file__).with_name("feeds.json").read_text(encoding="utf-8-sig"))
-    if not isinstance(feeds, list) or not all(isinstance(url, str) for url in feeds):
-        raise ValueError("feeds.json must contain feed URLs")
+    settings = load_settings()
+    started = time.monotonic()
+    # 旧設定は移行用に受け付ける。通常は取得元ごとの確認時刻と初回24時間で制御する。
+    legacy_start = os.environ.get("DELIVERY_START_AT")
+    start_at = parse_timestamp(legacy_start) if legacy_start is not None else None
+    feeds = settings.feeds
+
+    def seconds_left():
+        return settings.run_seconds - (time.monotonic() - started)
 
     blob_url = os.environ["STATE_BLOB_URL"]
     validate_https_url(blob_url, host_suffix=".blob.core.windows.net")
@@ -48,19 +52,26 @@ def run_azure():
                 # トークン取得関数を渡し、実際に翻訳するときだけ認証情報を取得します。
                 translator = FoundryTranslator(
                     os.environ["FOUNDRY_ENDPOINT"],
-                    os.environ["FOUNDRY_DEPLOYMENT"],
+                    settings.deployment,
                     lambda: (
                         credential.get_token("https://cognitiveservices.azure.com/.default").token
                     ),
                     http,
+                    requests_per_minute=settings.requests_per_minute,
+                    tokens_per_minute=settings.tokens_per_minute,
+                    seconds_left=seconds_left,
                 )
                 # Key Vault参照はFunctionsが解決済みの値を環境変数から受け取ります。
                 slack = SlackNotifier(os.environ["SLACK_WEBHOOK_URL"], http)
                 line_token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
-                line_recipient = os.environ.get("LINE_RECIPIENT_ID", "").strip()
+                line_recipient = (
+                    settings.line_recipient or os.environ.get("LINE_RECIPIENT_ID", "")
+                ).strip()
                 line = None
                 if line_token and line_recipient:
-                    line = LineNotifier(line_token, line_recipient, http)
+                    line = LineNotifier(
+                        line_token, line_recipient, http, daily_limit=settings.line_daily_limit
+                    )
                 elif line_token or line_recipient:
                     # トークンだけが設定済みでも、既存Slackの配信は止めません。
                     logging.warning("LINE delivery disabled: LINE configuration is incomplete")
@@ -76,7 +87,9 @@ def run_azure():
                         logging.info(
                             "Azure news delivery result: configured_feeds=%s articles=%s "
                             "sent_slack=%s sent_line=%s failed_feeds=%s "
-                            "translation_failures=%s delivery_failures=%s",
+                            "translation_failures=%s delivery_failures=%s "
+                            "translation_attempts=%s translation_limit=%s "
+                            "translation_limited=%s remaining=%s deferred=%s",
                             digest.total_feeds,
                             len(digest.articles),
                             digest.sent_slack,
@@ -84,42 +97,70 @@ def run_azure():
                             digest.failed_feeds,
                             digest.translation_failures,
                             digest.delivery_failures,
+                            digest.translation_attempts,
+                            digest.translation_limit,
+                            digest.translation_limited,
+                            digest.remaining,
+                            digest.deferred,
                         )
                     slack.send(digest)
 
                 def send_line(digest):
                     store.ensure_lock()
-                    line.send(digest)
+                    return line.send_many(
+                        digest,
+                        state,
+                        store.save,
+                        has_time=lambda: time.monotonic() - started < 1100,
+                    )
+
+                def fetch(url):
+                    store.ensure_lock()
+                    logging.info(
+                        "Azure news feed read: name=%s url=%s", settings.feed_names[url], url
+                    )
+                    return http.get(url)
 
                 # ここから先のRSS取得・翻訳・配信の順序はcore.pyに集約します。
                 result = run(
                     feeds,
-                    http.get,
+                    fetch,
                     translate,
                     send,
                     state,
                     datetime.now(JST).strftime("%Y-%m"),
                     store.save,
                     start_at=start_at,
-                    send_line=send_line if line is not None else None,
+                    send_line_batch=send_line if line is not None else None,
+                    monthly_limit=settings.monthly_limit,
+                    has_time=lambda: seconds_left() > 45,
+                    can_send_line=lambda: time.monotonic() - started < 1100,
+                    collect_since_last_run=True,
+                    lookback_hours=settings.lookback_hours,
                 )
                 logging.info(
                     "Azure news delivery completed: articles=%s failed_feeds=%s "
-                    "translation_failures=%s remaining=%s skipped_undated=%s",
+                    "translation_failures=%s remaining=%s skipped_undated=%s "
+                    "translation_attempts=%s translation_limit=%s "
+                    "translation_limited=%s deferred=%s",
                     len(result.articles),
                     result.failed_feeds,
                     result.translation_failures,
                     result.remaining,
                     result.skipped_undated,
+                    result.translation_attempts,
+                    result.translation_limit,
+                    result.translation_limited,
+                    result.deferred,
                 )
                 return result
 
 
 # @はこの関数の起動方法をAzureへ登録する印です。読み込み時に即実行はしません。
 @app.function_name(name="daily_news")
-# Flex LinuxのタイマーはUTC指定。23:00 UTC = 翌日08:00 JST。
+# 設定ファイルのJST時刻をUTCへ変換する。既定は08:00・20:00の2回。
 @app.timer_trigger(
-    schedule="0 0 23 * * *", arg_name="timer", run_on_startup=False, use_monitor=True
+    schedule=load_settings().schedule, arg_name="timer", run_on_startup=False, use_monitor=True
 )
 def daily_news(timer: func.TimerRequest) -> None:
     try:
