@@ -4,19 +4,7 @@ AzureのRSS / Atomを毎日 **08:00・20:00（日本時間）** に確認し、�
 
 ![配信と監視の全体像](docs/images/overview.png)
 
-<details>
-<summary>図のソース（Mermaid）</summary>
-
-```mermaid
-flowchart TD
-    rss["登録したRSS / Atom"] --> app["Azure Functions<br/>08:00・20:00 JST<br/>取得・翻訳・配信"]
-    app --> slack["Slack<br/>記事ごとに投稿"]
-    app --> line["LINE・任意<br/>記事をまとめて送信"]
-    app -. "完了ログを確認" .-> watch["Logic Apps<br/>08:45・20:45 JST"]
-    watch -->|完了未確認・検索失敗| slack
-```
-
-</details>
+[編集元（draw.io）](docs/images/overview.drawio) · [Azure公式アイコン](https://learn.microsoft.com/ja-jp/azure/architecture/icons/)
 
 RSSはサイトが公開する記事一覧です。アプリから定期的に取得する方式で、サイト側から通知が届く仕組みではありません。
 
