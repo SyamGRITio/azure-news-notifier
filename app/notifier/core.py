@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 from .feed_parser import has_japanese, parse_feed, parse_timestamp
 from .models import Article, DeliveryState, Digest, PendingArticle
@@ -12,6 +12,7 @@ FetchFeed = Callable[[str], bytes]
 TranslateArticle = Callable[[Article], Article]
 SendDigest = Callable[[Digest], None]
 SaveState = Callable[[DeliveryState], None]
+JST = timezone(timedelta(hours=9))
 
 
 def _collect(
@@ -80,7 +81,11 @@ def _prepare(item, translate, state, save, monthly_limit):
             translated = translate(article)
             if not isinstance(translated, Article) or translated.url != article.url:
                 raise ValueError("Translator changed article identity")
-        except TranslationDeferred:
+        except TranslationDeferred as error:
+            # HTTPを一度も送っていない場合だけ予約を返す。不明な通信失敗は戻さない。
+            if not error.request_sent:
+                state.translation_attempts -= 1
+                save(state)
             raise
         except Exception:
             translated, status = article, "failed"
@@ -112,6 +117,7 @@ def run(
     can_send_line: Callable[[], bool] | None = None,
     collect_since_last_run: bool = False,
     lookback_hours: int = 24,
+    current_time: Callable[[], datetime] | None = None,
 ) -> Digest:
     """daily_limitはローカル検証用。Azureでは固定件数ではなく実行時間で区切る。"""
     if not 1 <= len(feeds) <= 50:
@@ -125,8 +131,20 @@ def run(
     now = now or datetime.now(UTC)
     if now.utcoffset() is None:
         raise ValueError("now must have a timezone")
-    if state.month != month:
-        state.month, state.translation_attempts = month, 0
+
+    def refresh_month():
+        # 月は翻訳の開始時点で判定。実行中の月・年またぎでも次の記事から新しい枠を使う。
+        active_month = month
+        if current_time is not None:
+            stamp = current_time()
+            if stamp.utcoffset() is None:
+                raise ValueError("current_time must have a timezone")
+            active_month = stamp.astimezone(JST).strftime("%Y-%m")
+        if state.month != active_month:
+            state.month, state.translation_attempts = active_month, 0
+            save_state(state)
+
+    refresh_month()
     line_enabled = send_line is not None or send_line_batch is not None
     can_send_line = can_send_line or has_time
     if line_enabled and state.line_delivered_urls is None:
@@ -136,6 +154,7 @@ def run(
 
     # 無効にしたRSSの未送信記事も対象外にする。
     state.pending = {u: p for u, p in state.pending.items() if p.source in feeds}
+    state.line_uncertain_urls.intersection_update(state.pending)
     if state.line_inflight and (
         not line_enabled
         or any(a["url"] not in state.pending for a in state.line_inflight["articles"])
@@ -176,6 +195,7 @@ def run(
         if not has_time():
             deferred = True
             break
+        refresh_month()
         try:
             article, status = _prepare(item, translate, state, save_state, monthly_limit)
         except TranslationDeferred:
@@ -205,7 +225,11 @@ def run(
                     "Azure news article sent: destination=Slack source=%s url=%s", item.source, url
                 )
                 save_state(state)
-        if line_enabled and url not in state.line_delivered_urls:
+        if (
+            line_enabled
+            and url not in state.line_delivered_urls
+            and url not in state.line_uncertain_urls
+        ):
             if send_line_batch is not None:
                 line_ready.append(article)
             else:
@@ -245,8 +269,15 @@ def run(
         deferred = True
     state.pending = {u: p for u, p in state.pending.items() if not _done(u, state, line_enabled)}
     remaining = len(state.pending)
-    if remaining:
-        notices.append(f"未配信{remaining}件: 保存済みの未送信記事を次回へ引き継ぎます。")
+    uncertain = len(state.line_uncertain_urls)
+    if uncertain:
+        notices.append(
+            f"⚠ LINE {uncertain}件は送信結果が未確定です。"
+            "重複を避けるため自動再送を保留しています。"
+            "新着の配信は続けます。対象URLは実行ログに記録しています。"
+        )
+    if remaining > uncertain:
+        notices.append(f"未配信{remaining - uncertain}件: 次回へ引き継ぎます。")
     if skipped_undated:
         notices.append(f"日時不明: {skipped_undated}件を除外")
     save_state(state)
@@ -267,6 +298,7 @@ def run(
         deferred=deferred,
         translation_attempts=state.translation_attempts,
         translation_limit=monthly_limit,
+        held_line=uncertain,
     )
     send(digest)
     if errors:

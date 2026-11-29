@@ -86,19 +86,8 @@ class LineNotifier:
             raise ValueError("Preview exceeds one LINE request")
         self._post(messages, str(uuid.uuid4()))
 
-    def send_many(self, digest, state, save, *, now=None, has_time=lambda: True):
-        if digest.is_summary or not digest.articles:
-            return LineResult(0)
-        now = now or datetime.now(JST)
-        day, month = now.astimezone(JST).strftime("%Y-%m-%d"), now.astimezone(JST).strftime("%Y-%m")
-        if state.line_day != day:
-            state.line_day, state.line_requests_today = day, 0
-        if state.line_month != month:
-            state.line_month, state.line_month_used = month, 0
-        if state.line_delivered_urls is None:
-            state.line_delivered_urls = set()
-
-        # 月間枠は同じ公式アカウントの他の配信も含む。取得失敗では送信しない。
+    def _monthly_quota(self):
+        """アカウント全体の残数を取得。取得失敗では送信しない。"""
         quota = json.loads(self._http.get(QUOTA_URL, self._headers))
         usage = json.loads(self._http.get(QUOTA_URL + "/consumption", self._headers))
         used = usage.get("totalUsage")
@@ -107,14 +96,45 @@ class LineNotifier:
         limit = quota.get("value") if quota["type"] == "limited" else None
         if limit is not None and (type(limit) is not int or limit < 0):
             raise ValueError("Invalid LINE monthly limit")
-        # APIの反映遅延中も、このアプリが予約した回数を小さく戻さない。
-        state.line_month_used = max(state.line_month_used, used)
-        save(state)
+        return used, limit
+
+    def send_many(self, digest, state, save, *, now=None, has_time=lambda: True, clock=None):
+        if digest.is_summary or not digest.articles:
+            return LineResult(0)
+        # nowは固定日時のテスト用。本番は各送信前に現在時刻を取り直す。
+        clock = clock or (lambda: now if now is not None else datetime.now(JST))
+        if state.line_delivered_urls is None:
+            state.line_delivered_urls = set()
+        quota_month = None
         sent = 0
+
+        def result(notice=None):
+            return LineResult(sent, notice)
+
         while has_time():
-            remaining = [a for a in digest.articles if a.url not in state.line_delivered_urls]
+            stamp = clock()
+            if stamp.utcoffset() is None:
+                raise ValueError("LINE accounting time must have a timezone")
+            stamp = stamp.astimezone(JST)
+            day, month = stamp.strftime("%Y-%m-%d"), stamp.strftime("%Y-%m")
+            if state.line_day != day:
+                state.line_day, state.line_requests_today = day, 0
+            if state.line_month != month:
+                state.line_month, state.line_month_used = month, 0
+            if quota_month != month:
+                used, limit = self._monthly_quota()
+                # APIの反映遅延で、アプリが保存した予約数を小さく戻さない。
+                state.line_month_used = max(state.line_month_used, used)
+                quota_month = month
+                save(state)
+
+            remaining = [
+                a
+                for a in digest.articles
+                if a.url not in state.line_delivered_urls and a.url not in state.line_uncertain_urls
+            ]
             if not remaining:
-                return LineResult(sent)
+                return result()
             inflight = state.line_inflight
             if inflight is not None:
                 articles = [_read_article(a) for a in inflight["articles"]]
@@ -122,38 +142,42 @@ class LineNotifier:
                     state.line_inflight = None
                     save(state)
                     continue
-                # 前回の受付結果が不明なバッチを先に確定する。
-                # 新着の追加で今回の選択順が変わっても、別キーで再送してはいけない。
                 created = datetime.fromisoformat(inflight["created_at"])
-                if now - created >= timedelta(hours=23):
-                    return LineResult(
-                        sent, "LINE送信結果が未確定です。重複防止のため再送を保留しました。"
-                    )
-                # 日・月をまたいだ再試行も、新しい期間の送信枠を予約する。
-                # 前回受付済みだった場合は保守的に多く数えるが、上限超過を優先して防ぐ。
-                if (
-                    inflight.get("reserved_day", created.astimezone(JST).strftime("%Y-%m-%d"))
-                    != day
-                ):
-                    if state.line_requests_today >= self._daily_limit:
-                        return LineResult(sent, "LINEの日次送信枠に達しました。再送は保留します。")
+                # LINEの重複防止キーは24時間有効。余裕を取り23時間を過ぎたら再送しない。
+                # その記事だけ保留し、成功扱い・削除はせず、後続の新着を処理する。
+                if stamp - created >= timedelta(hours=23):
+                    for article in articles:
+                        state.line_uncertain_urls.add(article.url)
+                        logging.warning("Azure news LINE result uncertain: url=%s", article.url)
+                    state.line_inflight = None
+                    save(state)
+                    continue
+                # 新しい日・月での再試行にも枠を予約。受付済みだった場合は保守的に数える。
+                reserved_day = inflight.get(
+                    "reserved_day", created.astimezone(JST).strftime("%Y-%m-%d")
+                )
+                reserve_day = reserved_day != day
+                reserve_month = reserved_day[:7] != month
+                if reserve_day and state.line_requests_today >= self._daily_limit:
+                    return result("LINEの日次送信枠に達しました。再送は保留します。")
+                if reserve_month and limit is not None and state.line_month_used >= limit:
+                    return result("LINEの月間送信枠がありません。Slack配信は継続します。")
+                if reserve_day:
                     state.line_requests_today += 1
                     inflight["reserved_day"] = day
-                    if created.astimezone(JST).strftime("%Y-%m") != month:
+                    if reserve_month:
                         state.line_month_used += 1
                     save(state)
                 messages, _ = _messages(articles)
             else:
                 if state.line_requests_today >= self._daily_limit:
-                    return LineResult(
-                        sent, "LINEの日次送信枠に達しました。未送信記事は次回へ引き継ぎます。"
-                    )
+                    return result("LINEの日次送信枠に達しました。未送信記事は次回へ引き継ぎます。")
                 if limit is not None and state.line_month_used >= limit:
-                    return LineResult(sent, "LINEの月間送信枠がありません。Slack配信は継続します。")
+                    return result("LINEの月間送信枠がありません。Slack配信は継続します。")
                 messages, articles = _messages(remaining)
                 inflight = {
                     "key": str(uuid.uuid4()),
-                    "created_at": now.isoformat(),
+                    "created_at": stamp.isoformat(),
                     "reserved_day": day,
                     "recipient": self._recipient,
                     "articles": [_article_data(a) for a in articles],
@@ -170,4 +194,4 @@ class LineNotifier:
             state.line_inflight = None
             sent += len(articles)
             save(state)
-        return LineResult(sent, "LINE送信は残り時間不足のため次回へ引き継ぎます。")
+        return result("LINE送信は残り時間不足のため次回へ引き継ぎます。")

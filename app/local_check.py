@@ -257,6 +257,7 @@ def _run_live(feeds_path: Path, state_path: Path, month: str, *, smoke_test: boo
                 monthly_limit=settings.monthly_limit,
                 collect_since_last_run=True,
                 lookback_hours=settings.lookback_hours,
+                current_time=lambda: datetime.now(JST),
                 has_time=lambda: time.monotonic() - started < settings.run_seconds - 45,
                 send_line_batch=(
                     lambda digest: line.send_many(

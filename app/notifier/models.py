@@ -38,6 +38,8 @@ class DeliveryState:
     line_month: str = ""
     line_month_used: int = 0
     line_inflight: dict | None = None
+    # 再送の重複防止期限を過ぎた、結果未確定のURL。成功履歴とは分けて保留する。
+    line_uncertain_urls: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,7 @@ class Digest:
     deferred: bool = False
     translation_attempts: int = 0
     translation_limit: int = 300
+    held_line: int = 0
 
     @property
     def status(self) -> str:

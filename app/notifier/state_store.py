@@ -62,6 +62,7 @@ def _encode(state: DeliveryState) -> bytes:
             "line_month": state.line_month,
             "line_month_used": state.line_month_used,
             "line_inflight": state.line_inflight,
+            "line_uncertain_urls": sorted(state.line_uncertain_urls),
         }
     )
     return json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -132,6 +133,12 @@ def _decode(data: bytes) -> DeliveryState:
         for article in inflight["articles"]:
             _read_article(article)
     state.line_inflight = inflight
+    uncertain = value.get("line_uncertain_urls", [])
+    if not isinstance(uncertain, list) or not all(
+        isinstance(url, str) and is_article_url(url) for url in uncertain
+    ):
+        raise ValueError("Invalid uncertain LINE URLs")
+    state.line_uncertain_urls = set(uncertain)
     return state
 
 

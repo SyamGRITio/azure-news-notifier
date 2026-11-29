@@ -89,7 +89,7 @@ def run_azure():
                             "sent_slack=%s sent_line=%s failed_feeds=%s "
                             "translation_failures=%s delivery_failures=%s "
                             "translation_attempts=%s translation_limit=%s "
-                            "translation_limited=%s remaining=%s deferred=%s",
+                            "translation_limited=%s remaining=%s deferred=%s held_line=%s",
                             digest.total_feeds,
                             len(digest.articles),
                             digest.sent_slack,
@@ -102,6 +102,7 @@ def run_azure():
                             digest.translation_limited,
                             digest.remaining,
                             digest.deferred,
+                            digest.held_line,
                         )
                     slack.send(digest)
 
@@ -137,6 +138,7 @@ def run_azure():
                     can_send_line=lambda: time.monotonic() - started < 1100,
                     collect_since_last_run=True,
                     lookback_hours=settings.lookback_hours,
+                    current_time=lambda: datetime.now(JST),
                 )
                 logging.info(
                     "Azure news delivery completed: articles=%s failed_feeds=%s "

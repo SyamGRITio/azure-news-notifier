@@ -23,6 +23,10 @@ TRANSLATION_INSTRUCTION = (
 class TranslationDeferred(RuntimeError):
     """受付制限や残り時間の不足。原文へ置き換えず、次回へ引き継ぐ。"""
 
+    def __init__(self, message: str, *, request_sent: bool = True) -> None:
+        super().__init__(message)
+        self.request_sent = request_sent
+
 
 class FoundryTranslator:
     def __init__(
@@ -89,7 +93,9 @@ class FoundryTranslator:
                 wait = max(wait, interval - (time.monotonic() - self._last_request_at))
             # 通信・保存・結果通知に余裕を残す。巨大なRetry-Afterでは実行内で待たない。
             if wait + 45 > self._seconds_left():
-                raise TranslationDeferred("Not enough time for the next translation")
+                raise TranslationDeferred(
+                    "Not enough time for the next translation", request_sent=attempt > 0
+                )
             if wait > 0:
                 time.sleep(wait)
             self._last_request_at = time.monotonic()
