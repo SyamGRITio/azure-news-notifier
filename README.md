@@ -2,9 +2,9 @@
 
 AzureのRSS / Atomを毎日 **08:00・20:00（日本時間）** に確認し、英語のタイトルとRSS概要を日本語にしてSlackへ配信します。LINEは任意で追加できます。記事全文は取得・翻訳しません。
 
-![配信と監視の全体像](docs/images/overview.png)
+![配信と監視の全体像](docs/images/architecture.png)
 
-[編集元（draw.io）](docs/images/overview.drawio) · [Azure公式アイコン](https://learn.microsoft.com/ja-jp/azure/architecture/icons/)
+[編集元（draw.io）](docs/images/architecture.drawio) · [Azure公式アイコン](https://learn.microsoft.com/ja-jp/azure/architecture/icons/)
 
 RSSはサイトが公開する記事一覧です。アプリから定期的に取得する方式で、サイト側から通知が届く仕組みではありません。
 
