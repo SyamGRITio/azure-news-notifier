@@ -154,7 +154,7 @@ def test_supported_foundry_endpoint_forms(endpoint):
     translator = FoundryTranslator(endpoint, "gpt-5-nano", lambda: "x", http)
     translator.translate(Article("A", "B", "https://example.com"))
     assert http.calls[0][0].endswith("/openai/v1/chat/completions")
-    assert "/api/projects/" not in http.calls[0][0]
+    assert http.calls[0][0].startswith(endpoint.rstrip("/"))
 
 
 def test_foundry_project_uses_verified_openai_compatible_route():
@@ -166,7 +166,9 @@ def test_foundry_project_uses_verified_openai_compatible_route():
         http,
     )
     translator.translate(Article("A", "B", "https://example.com"))
-    assert http.calls[0][0] == "https://example.openai.azure.com/openai/v1/chat/completions"
+    assert http.calls[0][0] == (
+        "https://example.services.ai.azure.com/api/projects/project/openai/v1/chat/completions"
+    )
 
 
 def test_separate_slack_posts_checkpoint_each_article_and_retry_only_failed_one(
@@ -382,3 +384,44 @@ def test_line_only_replay_preserves_slack_history_and_translation_budget(tmp_pat
     assert store.load().delivered_urls == {url}
     assert store.load().line_delivered_urls == {url}
     assert store.load().translation_attempts == 4
+
+
+@pytest.mark.parametrize(
+    ("deployment", "effort", "limit"),
+    [("translation", "none", 400), ("another-model", "low", 1000), ("legacy-model", None, 400)],
+)
+def test_translation_request_is_configurable_without_model_name_branches(deployment, effort, limit):
+    http = FakeHttp()
+    translator = FoundryTranslator(
+        "https://example.services.ai.azure.com/openai/v1",
+        deployment,
+        lambda: "fake-token",
+        http,
+        reasoning_effort=effort,
+        max_completion_tokens=limit,
+    )
+    result = translator.translate(Article("Azure update", "A new feature", "https://example.com/a"))
+    assert result.title == "更新"
+    url, payload, headers = http.calls[0]
+    assert url == "https://example.services.ai.azure.com/openai/v1/chat/completions"
+    assert payload["model"] == deployment
+    assert payload["max_completion_tokens"] == limit
+    if effort is None:
+        assert "reasoning_effort" not in payload
+    else:
+        assert payload["reasoning_effort"] == effort
+    assert headers == {"Authorization": "Bearer fake-token"}
+
+
+@pytest.mark.parametrize("limit", [True, 0, -1, 4097])
+def test_invalid_translation_limit_is_rejected_before_network(limit):
+    http = FakeHttp()
+    with pytest.raises(ValueError):
+        FoundryTranslator(
+            "https://example.services.ai.azure.com",
+            "translation",
+            lambda: "x",
+            http,
+            max_completion_tokens=limit,
+        )
+    assert http.calls == []

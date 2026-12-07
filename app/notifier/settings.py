@@ -18,13 +18,11 @@ class Settings:
     lookback_hours: int
     deployment: str
     foundry_capacity: int
+    requests_per_minute: int
+    reasoning_effort: str | None
+    max_completion_tokens: int
     line_recipient: str
     line_daily_limit: int
-
-    @property
-    def requests_per_minute(self) -> int:
-        # gpt-5-nanoの換算比率：1 RPM / 1,000 TPM。
-        return self.foundry_capacity
 
     @property
     def tokens_per_minute(self) -> int:
@@ -60,16 +58,22 @@ def load_settings(path: Path | None = None) -> Settings:
         raise ValueError("settings.json: enable between 1 and 50 feeds")
     if not isinstance(foundry["deployment"], str) or not isinstance(line["recipient_id"], str):
         raise ValueError("settings.json: invalid model or recipient")
+    effort = foundry.get("reasoning_effort")
+    if effort not in (None, "none", "minimal", "low", "medium", "high", "xhigh", "max"):
+        raise ValueError("settings.json: invalid reasoning effort")
     return Settings(
-        path,
-        tuple(feeds),
-        feeds,
-        hours,
-        _integer(delivery["monthly_translation_limit"], 0, 1_000_000),
-        _integer(delivery["run_seconds"], 60, 900),
-        _integer(delivery["first_run_lookback_hours"], 1, 168),
-        foundry["deployment"],
-        _integer(foundry["capacity"], 1, 1000),
-        line["recipient_id"],
-        _integer(line["daily_request_limit"], 1, 6),
+        path=path,
+        feeds=tuple(feeds),
+        feed_names=feeds,
+        hours_jst=hours,
+        monthly_limit=_integer(delivery["monthly_translation_limit"], 0, 1_000_000),
+        run_seconds=_integer(delivery["run_seconds"], 60, 900),
+        lookback_hours=_integer(delivery["first_run_lookback_hours"], 1, 168),
+        deployment=foundry["deployment"],
+        foundry_capacity=_integer(foundry["capacity"], 1, 1000),
+        requests_per_minute=_integer(foundry["requests_per_minute"], 1, 100_000),
+        reasoning_effort=effort,
+        max_completion_tokens=_integer(foundry["max_completion_tokens"], 1, 4096),
+        line_recipient=line["recipient_id"],
+        line_daily_limit=_integer(line["daily_request_limit"], 1, 6),
     )

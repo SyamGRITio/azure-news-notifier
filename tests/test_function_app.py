@@ -92,7 +92,9 @@ def test_azure_wiring_uses_identity_blob_and_checks_lock_before_send(monkeypatch
 
     class Translator:
         def __init__(self, endpoint, deployment, token, http, **limits):
-            assert deployment == "gpt-5-nano"
+            assert deployment == "translation"
+            assert limits["reasoning_effort"] == "none"
+            assert limits["max_completion_tokens"] == 400
             assert token() == "fake-token"
             assert limits["requests_per_minute"] == 20
             assert limits["tokens_per_minute"] == 20000

@@ -226,6 +226,8 @@ def _run_live(feeds_path: Path, state_path: Path, month: str, *, smoke_test: boo
             settings.deployment,
             token_provider,
             http,
+            reasoning_effort=settings.reasoning_effort,
+            max_completion_tokens=settings.max_completion_tokens,
             requests_per_minute=settings.requests_per_minute,
             tokens_per_minute=settings.tokens_per_minute,
             seconds_left=lambda: settings.run_seconds - (time.monotonic() - started),

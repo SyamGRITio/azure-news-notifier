@@ -1,0 +1,9 @@
+using '../main.bicep'
+
+param env = 'prd'
+param region = 'jpe'
+param location = 'japaneast'
+
+// GitHubリポジトリの識別情報
+param githubAccount = 'YOUR_ACCOUNT@YOUR_ACCOUNT_ID'
+param githubRepositoryId = 'YOUR_REPOSITORY_ID'

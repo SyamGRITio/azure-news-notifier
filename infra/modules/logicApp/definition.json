@@ -1,0 +1,155 @@
+{
+    "definition": {
+        "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+        "contentVersion": "1.0.0.0",
+        "triggers": {
+            "Recurrence": {
+                "recurrence": {
+                    "interval": 1,
+                    "frequency": "Day",
+                    "timeZone": "Tokyo Standard Time",
+                    "schedule": {
+                        "minutes": "@createArray(parameters('monitoringDelayMinutes'))",
+                        "hours": "@parameters('deliveryHoursJst')"
+                    },
+                    "startTime": "2026-11-18T08:45:00"
+                },
+                "type": "Recurrence"
+            }
+        },
+        "actions": {
+            "Check_daily_completion": {
+                "runAfter": {},
+                "type": "Http",
+                "inputs": {
+                    "uri": "https://api.loganalytics.azure.com/v1/workspaces/@{parameters('workspaceId')}/query",
+                    "method": "POST",
+                    "headers": {
+                        "Content-Type": "application/json"
+                    },
+                    "body": {
+                        "query": "let checkedAt = now(); let todayJst = startofday(checkedAt + 9h) - 9h; let expected = toscalar(print hours = dynamic(@{string(parameters('deliveryHoursJst'))}) | mv-expand hour = hours to typeof(long) | extend planned = todayJst + hour * 1h | extend planned = iff(planned > checkedAt, planned - 1d, planned) | summarize max(planned)); AppTraces | where TimeGenerated between (expected .. checkedAt) | where _ResourceId endswith '/components/@{parameters('appInsightsName')}' | where Message startswith 'Azure news delivery completed:' | summarize Completed=count()",
+                        "timespan": "P1D"
+                    },
+                    "authentication": {
+                        "type": "ManagedServiceIdentity",
+                        "audience": "https://api.loganalytics.io"
+                    }
+                },
+                "runtimeConfiguration": {
+                    "contentTransfer": {
+                        "transferMode": "Chunked"
+                    }
+                }
+            },
+            "Alert_message": {
+                "runAfter": {
+                    "Check_daily_completion": [
+                        "Succeeded",
+                        "Failed",
+                        "TimedOut"
+                    ]
+                },
+                "type": "Compose",
+                "inputs": "@if(\n  equals(actions('Check_daily_completion')?['status'], 'Succeeded'),\n  if(\n    greater(\n      coalesce(body('Check_daily_completion')?['tables']?[0]?['rows']?[0]?[0], 0),\n      0\n    ),\n    '',\n    '⚠️【Azure Functions】配信完了を確認できませんでした。Functionsの実行ログを確認してください。'\n  ),\n  '⚠️【Logic Apps】ログ検索に失敗しました。配信状況は未確認です。Logic Appsの実行履歴を確認してください。'\n)"
+            },
+            "Condition": {
+                "actions": {
+                    "Get_slack_secret": {
+                        "type": "Http",
+                        "inputs": {
+                            "uri": "@{parameters('vaultUri')}secrets/slack-webhook-url?api-version=7.4",
+                            "method": "GET",
+                            "authentication": {
+                                "type": "ManagedServiceIdentity",
+                                "audience": "https://vault.azure.net"
+                            }
+                        },
+                        "runtimeConfiguration": {
+                            "contentTransfer": {
+                                "transferMode": "Chunked"
+                            },
+                            "secureData": {
+                                "properties": [
+                                    "inputs",
+                                    "outputs"
+                                ]
+                            }
+                        }
+                    },
+                    "Send_to_slack": {
+                        "runAfter": {
+                            "Get_slack_secret": [
+                                "Succeeded"
+                            ]
+                        },
+                        "type": "Http",
+                        "inputs": {
+                            "uri": "@body('Get_slack_secret')?['value']",
+                            "method": "POST",
+                            "headers": {
+                                "Content-Type": "application/json"
+                            },
+                            "body": {
+                                "text": "@{outputs('Alert_message')}",
+                                "unfurl_links": false,
+                                "unfurl_media": false
+                            },
+                            "retryPolicy": {
+                                "type": "none"
+                            }
+                        },
+                        "runtimeConfiguration": {
+                            "contentTransfer": {
+                                "transferMode": "Chunked"
+                            },
+                            "secureData": {
+                                "properties": [
+                                    "inputs",
+                                    "outputs"
+                                ]
+                            }
+                        }
+                    }
+                },
+                "runAfter": {
+                    "Alert_message": [
+                        "Succeeded"
+                    ]
+                },
+                "else": {
+                    "actions": {}
+                },
+                "expression": {
+                    "and": [
+                        {
+                            "equals": [
+                                "@empty(outputs('Alert_message'))",
+                                false
+                            ]
+                        }
+                    ]
+                },
+                "type": "If"
+            }
+        },
+        "outputs": {},
+        "parameters": {
+            "workspaceId": {
+                "type": "String"
+            },
+            "appInsightsName": {
+                "type": "String"
+            },
+            "vaultUri": {
+                "type": "String"
+            },
+            "deliveryHoursJst": {
+                "type": "Array"
+            },
+            "monitoringDelayMinutes": {
+                "type": "Int"
+            }
+        }
+    }
+}
