@@ -5,5 +5,5 @@ param region = 'jpe'
 param location = 'japaneast'
 
 // GitHubリポジトリの識別情報
-param githubAccount = 'SyamGRITio@195118654'
-param githubRepositoryId = '1458523504'
+param githubAccount = 'YOUR_ACCOUNT@YOUR_ACCOUNT_ID'
+param githubRepositoryId = 'YOUR_REPOSITORY_ID'
