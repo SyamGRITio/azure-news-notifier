@@ -50,6 +50,13 @@ resource func 'Microsoft.Web/sites@2024-11-01' = {
         instanceMemoryMB: 512
       }
     }
+    siteConfig: {
+      cors: {
+        allowedOrigins: [
+          'https://portal.azure.com'
+        ]
+      }
+    }
     ipMode: 'IPv4'
     httpsOnly: true
     publicNetworkAccess: 'Enabled'
