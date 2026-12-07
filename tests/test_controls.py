@@ -716,3 +716,39 @@ def test_new_translation_wait_does_not_block_saved_line_delivery(tmp_path):
     assert store.load().line_delivered_urls == {old.url}
     assert set(store.load().pending) == {"https://example.com/new"}
     assert store.load().translation_attempts == 1
+
+
+def test_model_request_settings_are_loaded_from_the_same_file(tmp_path):
+    data = json.loads(load_settings().path.read_text(encoding="utf-8"))
+    data["foundry"].update(
+        deployment="another-deployment",
+        requests_per_minute=7,
+        reasoning_effort=None,
+        max_completion_tokens=800,
+    )
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    settings = load_settings(path)
+    assert settings.deployment == "another-deployment"
+    assert settings.requests_per_minute == 7
+    assert settings.tokens_per_minute == 20000
+    assert settings.reasoning_effort is None
+    assert settings.max_completion_tokens == 800
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("requests_per_minute", 0),
+        ("max_completion_tokens", True),
+        ("max_completion_tokens", 4097),
+        ("reasoning_effort", "unknown"),
+    ],
+)
+def test_invalid_model_request_settings_fail_before_network(tmp_path, key, value):
+    data = json.loads(load_settings().path.read_text(encoding="utf-8"))
+    data["foundry"][key] = value
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_settings(path)

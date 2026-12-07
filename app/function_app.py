@@ -60,6 +60,8 @@ def run_azure():
                         credential.get_token("https://cognitiveservices.azure.com/.default").token
                     ),
                     http,
+                    reasoning_effort=settings.reasoning_effort,
+                    max_completion_tokens=settings.max_completion_tokens,
                     requests_per_minute=settings.requests_per_minute,
                     tokens_per_minute=settings.tokens_per_minute,
                     seconds_left=seconds_left,

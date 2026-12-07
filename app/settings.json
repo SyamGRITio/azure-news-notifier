@@ -9,8 +9,17 @@
     "first_run_lookback_hours": 24
   },
   "foundry": {
-    "deployment": "gpt-5-nano",
-    "capacity": 20
+    "deployment": "translation",
+    "model": {
+      "format": "OpenAI",
+      "name": "gpt-5.4-mini",
+      "version": "2026-03-17"
+    },
+    "sku": "DataZoneStandard",
+    "capacity": 20,
+    "requests_per_minute": 20,
+    "reasoning_effort": "none",
+    "max_completion_tokens": 400
   },
   "line": {
     "recipient_id": "",
