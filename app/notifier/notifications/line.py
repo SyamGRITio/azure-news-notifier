@@ -5,7 +5,7 @@ import logging
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from urllib.error import HTTPError
 
 from ..state_store import _article_data, _read_article
@@ -188,8 +188,10 @@ class LineNotifier:
                 # 送信前に予約保存。同じキーで再開し、応答消失時の二重投稿を防ぐ。
                 save(state)
             self._post(messages, inflight["key"])
+            delivered_at = clock().astimezone(UTC)
             for article in articles:
                 state.line_delivered_urls.add(article.url)
+                state.line_delivered_at[article.url] = delivered_at
                 logging.info("Azure news article sent: destination=LINE url=%s", article.url)
             state.line_inflight = None
             sent += len(articles)

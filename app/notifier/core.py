@@ -13,6 +13,7 @@ TranslateArticle = Callable[[Article], Article]
 SendDigest = Callable[[Digest], None]
 SaveState = Callable[[DeliveryState], None]
 JST = timezone(timedelta(hours=9))
+SUCCESS_HISTORY_RETENTION = timedelta(days=60)
 
 
 def _collect(
@@ -98,6 +99,30 @@ def _done(url, state, line_enabled):
     return url in state.delivered_urls and (not line_enabled or url in state.line_delivered_urls)
 
 
+def _maintain_success_history(state: DeliveryState, now: datetime) -> bool:
+    """旧履歴の移行日時を記録し、再開に不要な期限切れの成功履歴を削除する。"""
+    changed = False
+    cutoff = now - SUCCESS_HISTORY_RETENTION
+    for urls, delivered_at in (
+        (state.delivered_urls, state.slack_delivered_at),
+        (state.line_delivered_urls, state.line_delivered_at),
+    ):
+        if urls is None:
+            continue
+        missing = urls - delivered_at.keys()
+        delivered_at.update(dict.fromkeys(missing, now))
+        expired = {
+            url
+            for url, stamp in delivered_at.items()
+            if stamp <= cutoff and url not in state.pending
+        }
+        urls.difference_update(expired)
+        for url in expired:
+            del delivered_at[url]
+        changed = changed or bool(missing or expired)
+    return changed
+
+
 def run(
     feeds: Sequence[str],
     fetch: FetchFeed,
@@ -116,7 +141,7 @@ def run(
     has_time: Callable[[], bool] = lambda: True,
     can_send_line: Callable[[], bool] | None = None,
     collect_since_last_run: bool = False,
-    lookback_hours: int = 24,
+    lookback_hours: int = 12,
     current_time: Callable[[], datetime] | None = None,
 ) -> Digest:
     """daily_limitはローカル検証用。Azureでは固定件数ではなく実行時間で区切る。"""
@@ -147,9 +172,12 @@ def run(
     refresh_month()
     line_enabled = send_line is not None or send_line_batch is not None
     can_send_line = can_send_line or has_time
+    if _maintain_success_history(state, now.astimezone(UTC)):
+        save_state(state)
     if line_enabled and state.line_delivered_urls is None:
         # LINEを追加しただけで過去のSlack記事を再送しない。
         state.line_delivered_urls = set(state.delivered_urls)
+        state.line_delivered_at = dict(state.slack_delivered_at)
         save_state(state)
 
     # 無効にしたRSSの未送信記事も対象外にする。
@@ -228,6 +256,8 @@ def run(
                 notices.append("Slack送信失敗: 未送信の記事は次回再試行")
             else:
                 state.delivered_urls.add(url)
+                delivered_at = current_time() if current_time else now
+                state.slack_delivered_at[url] = delivered_at.astimezone(UTC)
                 sent_slack += 1
                 delivered[url] = article
                 logging.info(
@@ -249,6 +279,9 @@ def run(
                     notices.append("LINE送信失敗: 未送信の記事は次回再試行")
                 else:
                     state.line_delivered_urls.add(url)
+                    state.line_delivered_at[url] = (
+                        current_time() if current_time else now
+                    ).astimezone(UTC)
                     sent_line += 1
                     delivered[url] = article
                     save_state(state)

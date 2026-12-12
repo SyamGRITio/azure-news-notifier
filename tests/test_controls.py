@@ -1,10 +1,10 @@
 import json
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from notifier.core import run
-from notifier.models import Article, DeliveryState, Digest
+from notifier.models import Article, DeliveryState, Digest, PendingArticle
 from notifier.notifications.line import LineNotifier
 from notifier.settings import load_settings
 from notifier.state_store import JsonStateStore
@@ -30,7 +30,98 @@ def test_single_settings_file_selects_feeds_and_builds_two_timer_hours():
     assert settings.schedule == "0 0 11,23 * * *"
     assert settings.line_daily_limit == 6
     assert settings.requests_per_minute == 20
+    assert settings.lookback_hours == 12
     assert len(settings.feeds) == 9
+
+
+@pytest.mark.parametrize("previous_success", [False, True])
+def test_twelve_hour_overlap_keeps_boundary_after_fetch_failure(previous_success):
+    evening = NOW.replace(hour=20)
+    base = NOW if previous_success else evening
+    boundary = base - timedelta(hours=12)
+    state = DeliveryState()
+    if previous_success:
+        state.feed_cursors["feed"] = NOW.isoformat()
+
+    def fail_fetch(_):
+        raise OSError("RSS unavailable")
+
+    def deliver(fetch):
+        return run(
+            ["feed"],
+            fetch,
+            lambda article: article,
+            lambda _: None,
+            state,
+            "2026-12",
+            lambda _: None,
+            now=evening,
+            collect_since_last_run=True,
+        )
+
+    assert deliver(fail_fetch).failed_feeds == 1
+    assert state.feed_cursors.get("feed") == (NOW.isoformat() if previous_success else None)
+    entries = rss(
+        ("before", "更新", (boundary - timedelta(seconds=1)).isoformat()),
+        ("boundary", "更新", boundary.isoformat()),
+        ("future", "更新", (evening + timedelta(seconds=1)).isoformat()),
+    )
+    assert [article.url for article in deliver(lambda _: entries).articles] == [
+        "https://example.com/boundary"
+    ]
+    assert not deliver(lambda _: entries).articles
+
+
+def test_success_history_migrates_once_and_expires_without_losing_pending(tmp_path):
+    path = tmp_path / "state.json"
+    store = JsonStateStore(path)
+    slack = "https://example.com/slack"
+    line = "https://example.com/line"
+    partial = "https://example.com/partial"
+    legacy_state = {
+        "month": "2026-12",
+        "translation_attempts": 7,
+        "delivered_urls": [slack, partial],
+        "line_delivered_urls": [line],
+        "line_day": "2027-01-30",
+        "line_requests_today": 3,
+        "line_month": "2027-01",
+        "line_month_used": 9,
+    }
+    path.write_text(json.dumps(legacy_state), encoding="utf-8")
+
+    def run_at(stamp, state):
+        return run(
+            ["feed"],
+            lambda _: rss(),
+            lambda _: pytest.fail("Must reuse translation"),
+            lambda digest: digest.is_summary or pytest.fail("Must not resend Slack"),
+            state,
+            state.month,
+            store.save,
+            now=stamp,
+            send_line_batch=lambda _: pytest.fail("Uncertain LINE must stay held"),
+        )
+
+    state = store.load()
+    translated = Article("訳文", "概要", partial, NOW)
+    state.pending[partial] = PendingArticle(Article("English", "Text", partial), "feed", translated)
+    state.line_uncertain_urls.add(partial)
+    run_at(NOW, state)
+    migrated_at = NOW.astimezone(UTC)
+    before_expiry = NOW + timedelta(days=60, seconds=-1)
+    run_at(before_expiry, store.load())
+    state = store.load()
+    assert state.slack_delivered_at[slack] == state.line_delivered_at[line] == migrated_at
+    run_at(NOW + timedelta(days=60), state)
+    state = store.load()
+    assert state.delivered_urls == {partial}
+    assert state.line_delivered_urls == set()
+    assert state.pending[partial].translated == translated
+    assert state.line_uncertain_urls == {partial}
+    assert state.translation_attempts == 7
+    assert state.line_requests_today == 3
+    assert state.line_month_used == 9
 
 
 def test_invalid_settings_rejected_before_network(tmp_path):
@@ -293,7 +384,10 @@ def test_line_only_retry_reuses_translation_and_removes_completed_content(tmp_pa
     )
     assert second.sent_slack == 0 and second.sent_line == 1
     assert len(translations) == 1
-    assert store.load().pending == {}
+    saved = store.load()
+    assert saved.pending == {}
+    assert saved.slack_delivered_at["https://example.com/a"] == NOW.astimezone(UTC)
+    assert saved.line_delivered_at["https://example.com/a"] == now.astimezone(UTC)
 
 
 def test_collection_failure_does_not_advance_feed_cursor():
