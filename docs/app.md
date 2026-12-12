@@ -108,7 +108,7 @@ GitHub Actionsの配備は別の認証経路です。GitHubが発行したOIDC�
 | `delivery.hours_jst` | `[8, 20]` | 日本時間の配信時刻。分・秒は0 |
 | `delivery.monthly_translation_limit` | `300` | 月間の翻訳試行枠。日本時間の月替わりに回数だけリセット |
 | `delivery.run_seconds` | `900` | 記事処理の時間予算。設定可能範囲60〜900秒 |
-| `delivery.first_run_lookback_hours` | `24` | 初回は実行時刻、以後は前回確認時刻からさかのぼる時間 |
+| `delivery.first_run_lookback_hours` | `12` | 初回は実行時刻、以後は前回取得成功時刻からさかのぼる時間 |
 | `foundry.deployment` | `translation` | Azure側のモデルデプロイ名。Bicepは `gpt-5.4-mini` を配備 |
 | `foundry.capacity` / `requests_per_minute` | `20` / `20` | アプリ内の20,000 TPM / 20 RPM。Azure側の割り当てに合わせる |
 | `foundry.reasoning_effort` / `max_completion_tokens` | `none` / `400` | 翻訳要求の推論設定と出力トークン上限 |
@@ -167,14 +167,16 @@ flowchart TD
 
 RSSの取得後、**有効な記事リンクがあり、状態に配信済み・処理中として登録されておらず、記事日時が対象期間内**なら、`state.json` の `pending` に追加します。`state.json` が存在しない初回は空の状態から始め、同じ日時条件で判定します。
 
-さかのぼる時間は `delivery.first_run_lookback_hours`（既定24時間、設定範囲1〜168時間）です。設定名に `first_run` とありますが、2回目以降も使います。
+さかのぼる時間は `delivery.first_run_lookback_hours`（既定12時間、設定範囲1〜168時間）です。設定名に `first_run` とありますが、2回目以降も使います。
 
 | そのRSSの状態 | 新規記事の対象期間（既定） |
 | --- | --- |
-| 取得成功の記録がない | 今回の実行時刻の24時間前から今回の実行時刻まで |
-| 取得成功の記録がある | そのRSSの前回取得成功時刻の24時間前から今回の実行時刻まで |
+| 取得成功の記録がない | 今回の実行時刻の12時間前から今回の実行時刻まで |
+| 取得成功の記録がある | そのRSSの前回取得成功時刻の12時間前から今回の実行時刻まで |
 
-たとえば前回が12月1日08:00、今回が同日20:00なら、11月30日08:00からの36時間分を確認します。RSSの取得に失敗すると前回の成功時刻は進まず、復旧時は対象期間が広がります。`pending` に保存済みの記事には日時条件を再適用しません。RSSを無効にすると、そのRSSの `pending` も処理対象から外します。
+たとえば前回が12月12日08:00、今回が同日20:00なら、12月11日20:00からの24時間分を確認します。12時間重ねるのはRSSへの掲載遅れを拾うためです。期間外の記事は遅れて掲載されても拾えない場合があります。RSS取得の回数や通信量が減るとは限りません。
+
+取得に失敗したRSSの成功時刻は進まず、復旧時は対象期間が広がります。`pending` に保存済みの記事には日時条件を再適用しません。RSSを無効にすると、そのRSSの `pending` も処理対象から外します。
 
 ## 4. 実行時間と送信単位
 
@@ -210,7 +212,7 @@ LINEは同じ公式アカウント全体の月間上限・使用量をAPIで確�
 
 Azureの請求額を止める上限は、この構成にはありません。使いすぎに気づくため、Azure Cost Managementで実績や予測に対する通知を設定できます。[Azureの予算とアラート](https://learn.microsoft.com/ja-jp/azure/cost-management/tutorial-acm-create-budgets)
 
-`state.json` は同じBlobに上書きします。配信済みURLを保持するため、ファイル自体は長期的に大きくなります。ファイルを丸ごと期限で削除すると、重複防止の記録・未配信の記事・使用枠のカウンターも失われます。
+`state.json` は同じBlobに上書きします。Pythonが配信済みURLだけを整理するため、Blob全体を期限で削除する設定は不要です。Storageの料金は保存容量に加えて読み書きにもかかるため、履歴を整理しても操作回数は減りません。
 
 ### 翻訳モデルの更新
 
@@ -251,7 +253,11 @@ Git Bashでは各行の先頭の `&` を外します。Linux / macOSではPython
 | 一部のRSS取得に失敗 | 他のRSSは続行し、失敗したRSSの確認時刻は維持 |
 | LINEの日次・月間枠不足 | LINE分を保存し、Slack配信は続行 |
 
-完了後は記事本文・訳文を待ち行列から除き、重複防止用URLを残します。配信済みURLは自動削除しません。RSSから消えた未保存の記事は復元できず、API受付は端末での到着や既読を保証しません。
+完了後は記事内容・訳文を待ち行列から除き、宛先ごとの成功時刻とURLを残します。次回以降の実行で、成功から60日経過した履歴を整理します。`pending` の記事は、片方だけ配信に成功していても再開用の履歴を残します。履歴を整理した後に同じURLがRSSに再登場し、日時条件を満たせば再配信されることがあります。
+
+日時を持たない旧履歴は、移行時刻から60日保持します。新形式を旧版は読み込めないため、既存環境を更新する前に `state.json` のバックアップを保管してください。
+
+RSSから消えた未保存の記事は復元できず、API受付は端末での到着や既読を保証しません。
 
 ## ログと保存状態の確認
 
@@ -281,7 +287,7 @@ AppTraces
 | 項目 | 内容 |
 |---|---|
 | `month` / `translation_attempts` | 翻訳枠の月と使用数 |
-| `delivered_urls` / `line_delivered_urls` | Slack / LINEの配信除外URL。LINE導入時に引き継いだURLも含む |
+| `delivered_urls` / `line_delivered_urls` | Slack / LINEの配信除外URLとUTCの成功時刻。LINE導入時に引き継いだURLも含む |
 | `pending` / `feed_cursors` | 作業途中の記事・訳文 / RSS別の前回確認時刻 |
 | `line_day` / `line_requests_today` | LINEの日付と送信予約数 |
 | `line_month` / `line_month_used` | LINEの月と、API使用量・アプリ予約から保持する使用数 |
