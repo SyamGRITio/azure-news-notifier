@@ -1,6 +1,6 @@
 # インフラ設計
 
-[README](../README.md) / [アプリの仕組み](code-design.md) / [設定・運用マニュアル](app-manual.md)
+[README](../README.md) / [構築ガイド](create_guide.md) / [アプリの使い方と内部構成](app.md)
 
 ## 構成と責務
 
