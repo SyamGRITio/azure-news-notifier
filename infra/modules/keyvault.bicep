@@ -1,9 +1,9 @@
 param env string
-param region string
+param nameSuffix string
 param location string
 
 resource kv 'Microsoft.KeyVault/vaults@2026-05-15' = {
-  name: 'kv-azurenews-${env}-${region}'
+  name: 'kv-azurenews-${env}-${nameSuffix}'
   location: location
   properties: {
     tenantId: tenant().tenantId

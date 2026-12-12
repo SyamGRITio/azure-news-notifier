@@ -1,9 +1,9 @@
 param env string
-param region string
+param nameSuffix string
 param location string
 
 resource st 'Microsoft.Storage/storageAccounts@2026-06-01' = {
-  name: 'stazurenews${env}${region}'
+  name: 'stazurenews${env}${nameSuffix}'
   location: location
   sku: {
     name: 'Standard_LRS'

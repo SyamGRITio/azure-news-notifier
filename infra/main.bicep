@@ -6,12 +6,16 @@ param location string
 
 param githubAccount string
 param githubRepositoryId string
+param useGeneratedSuffix bool = false
+
+// グローバルで名前が重複しにくいよう、Key VaultとStorageの名前にリソースグループIDのハッシュの先頭4文字を使う。
+var globalNameSuffix = useGeneratedSuffix ? take(uniqueString(resourceGroup().id), 4) : region
 
 // Keyvault
 module keyvault 'modules/keyvault.bicep' = {
   params: {
     env: env
-    region: region
+    nameSuffix: globalNameSuffix
     location: location
   }
 }
@@ -20,7 +24,7 @@ module keyvault 'modules/keyvault.bicep' = {
 module storageAccount 'modules/storageAccount.bicep' = {
   params: {
     env: env
-    region: region
+    nameSuffix: globalNameSuffix
     location: location
   }
 }

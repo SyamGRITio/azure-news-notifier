@@ -3,6 +3,7 @@ using '../main.bicep'
 param env = 'dev'
 param region = 'jpe'
 param location = 'japaneast'
+param useGeneratedSuffix = true
 
 // GitHubリポジトリの識別情報
 param githubAccount = 'YOUR_ACCOUNT@YOUR_ACCOUNT_ID'
