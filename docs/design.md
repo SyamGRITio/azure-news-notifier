@@ -4,121 +4,61 @@
 
 ## 構成と責務
 
-![Azureリソースと通信](images/physical.png)
+![Azure Functionsの配信とLogic Appsによる完了監視](images/architecture.png)
 
-<details>
-<summary>図のソース（Mermaid）</summary>
-
-```mermaid
-flowchart TD
-    rss["公開RSS / Atom"] --> func["Azure Functions・Flex従量課金<br/>08:00・20:00 JST"]
-    func --> foundry["Foundry / gpt-5-nano"]
-    func <--> storage["Storage / Blob<br/>配信状態・排他"]
-    vault["Key Vault<br/>Webhook・LINEトークン"] -->|アプリ設定の参照| func
-    func --> slack["Slack"]
-    func --> line["LINE・任意"]
-    func --> appi["Application Insights"]
-    appi --> logs["Log Analytics"]
-    logic["Logic Apps・従量課金<br/>08:45・20:45 JST"] -->|完了ログを検索| logs
-    logic -->|異常時だけシークレット取得| vault
-    logic -->|異常時だけ通知| slack
-    github["GitHub Actions<br/>OIDC・デプロイ専用ID"] -->|配置| func
-```
-
-</details>
-
-Functionsは配信、Logic Appsは外部からの完了確認を担当します。監視用アラートルール・アクショングループを追加せず、検索・判定・通知をLogic Appsにまとめる構成です。Logic Apps自体が停止した場合の独立した監視は含みません。
+Azure Functionsが記事を配信し、別のLogic Appが完了を確認します。Functionsが起動しなかった場合も、Logic Appが動作していれば完了ログの欠落を検知できます。検索・判定・Slack通知はLogic Appで行います。
 
 ## リソース設定
 
-名前は例です。`dev`は環境、`jpe`はJapan Eastです。Storage・Key Vaultなどは利用者ごとに一意の名前にします。
+表は構築ガイドの例（`prd`、`location = 'japaneast'`、`region = 'jpe1234'`）です。Key VaultとStorageの末尾 `p7x2` は、BicepがリソースグループIDから生成する4文字の例です。
 
 | リソース | 名前の例 | 設定・用途 |
-|---|---|---|
-| Resource Group | `rg-azurenews-dev-jpe-001` | Japan East |
-| Foundry | `aif-azurenews-dev-jpe-001` | gpt-5-nano / Global Standard / 20,000 TPM・20 RPM |
-| Foundryプロジェクト | `prj-azurenews-dev-001` | プロジェクト管理。モデル直接呼び出しに必須ではない |
-| モデルデプロイ | `gpt-5-nano` | バージョン例2025-08-07、DefaultV2、有効期限到達時に更新 |
-| Key Vault | `kv-azurenews-dev-jpe-001` | Standard・RBAC。`slack-webhook-url`・`line-channel-access-token` |
-| Storage | `stazurenewsdevjpe001` | StorageV2・Standard LRS・匿名公開無効・TLS1.2以上 |
-| 状態コンテナー | `notifier-state` | 非公開。`state.json`はアプリが作成 |
-| Functionsプラン | 環境ごとに指定 | Flex従量課金・Always Ready 0 |
-| Function App | `func-azurenews-dev-jpe-001` | Linux / Python3.12 / 512MB / システム割り当てID |
-| Timer | `daily_news` | `0 0 11,23 * * *`：UTC11・23時＝JST20・08時 |
-| Application Insights | `appi-azurenews-dev-jpe-001` | アプリログ・実行時間を記録 |
-| Log Analytics | `log-azurenews-dev-jpe-001` | ログ保存・KQL検索 |
-| デプロイ用ID | `id-azurenews-deploy-dev-jpe-001` | ユーザー割り当てID・GitHub Actions OIDC |
-| Logic Apps | `logic-azurenews-dev-jpe-001` | 従量課金・ステートフル・システム割り当てID |
+| --- | --- | --- |
+| リソースグループ | `rg-azurenews-prd-jpe1234` | 東日本 |
+| Foundry | `aif-azurenews-prd-jpe1234` | アプリが翻訳APIを呼ぶアカウント |
+| Foundryプロジェクト | `proj-azurenews-prd-jpe1234` | Foundry内のプロジェクト。アプリはアカウント側のエンドポイントを使用 |
+| モデルデプロイ | `translation` | `gpt-5.4-mini` / `2026-03-17` / `DataZoneStandard` / 容量20。現行バージョンの提供終了時に更新 |
+| Key Vault | `kv-azurenews-prd-p7x2` | Standard・RBAC。SlackとLINEの接続情報を保持 |
+| Storage Account | `stazurenewsprdp7x2` | StorageV2・Standard LRS・匿名公開無効。削除されたBlobとコンテナの保持期間は7日 |
+| Functionsプラン | `asp-azurenews-prd-jpe1234` | Flex Consumption（`FC1`）。Always Readyは未設定 |
+| Function App | `func-azurenews-prd-jpe1234` | Linux・Python 3.12・512 MB。`daily_news` を08:00と20:00 JSTに実行 |
+| Application Insights | `appi-azurenews-prd-jpe1234` | Functionsの実行ログを収集 |
+| Log Analytics | `log-azurenews-prd-jpe1234` | ログを30日保持し、KQLで検索 |
+| Logic App | `logic-azurenews-prd-jpe1234` | 配信予定の45分後（08:45と20:45 JST）に完了を確認 |
+| デプロイ用ID | `id-azurenews-deploy-prd-jpe1234` | GitHub Actionsが使用するユーザー割り当てマネージドID |
 
-Functionsホスト・配置パッケージ・配信状態は同じストレージアカウント内で用途を分けます。RSS登録はアプリ同梱の`settings.json`に置き、Blobには置きません。
+ストレージは1アカウント内で、配備パッケージ用の `app-package`、Functionsホスト用の `azure-webjobs-hosts` と `azure-webjobs-secrets`、配信状態用の `notifier-state` に分けています。`state.json` はアプリが作成します。
 
-## 認証の境界
+## 認証と権限
 
-| 実行主体 | 対象・権限 |
-|---|---|
-| Functionsのシステム割り当てID | モデル呼び出し、Key Vaultシークレット取得、Blobの読み書き・lease |
-| デプロイ用ユーザー割り当てID | 対象Function Appへのデプロイ。アプリ実行用IDとは分離 |
-| Logic Appsのシステム割り当てID | 対象ワークスペースのログ検索、Slack用シークレット取得 |
-| 開発者のローカル確認 | Azure CLIなど本人の資格情報。Azure実行時には使わない |
+FunctionsとLogic Appはそれぞれ自身のシステム割り当てマネージドIDを使います。Microsoft Entra IDからアクセス先ごとのトークンを取得し、APIに提示します。各サービスは、そのリソースに割り当てられたロールで操作を認可します。
 
-モデル直接呼び出しでは対象Foundryの`Cognitive Services OpenAI User`、シークレット取得では`Key Vault Secrets User`を使用します。Logic Appsのログ検索には対象ワークスペースの`Log Analytics Reader`を使用します。Functionsホスト・デプロイ用Storageの権限は、アプリ状態Blobの権限とは別に確認します。
+| 誰が使うか | アクセス先とロール | 操作 |
+| --- | --- | --- |
+| Function App | Storage Accountの `Storage Blob Data Owner` | Functionsホストと配備用のBlob、`state.json` の読み書きと排他 |
+| Function App | Foundryアカウントの `Cognitive Services OpenAI User` | 翻訳APIの呼び出し |
+| Functionsプラットフォーム | Key Vaultの `Key Vault Secrets User` | Function AppのIDでKey Vault参照を解決。Pythonは解決済みの環境変数を読む |
+| Logic App | Log Analyticsワークスペースの `Log Analytics Reader` | 完了ログを検索 |
+| Logic App | Key Vaultの `Key Vault Secrets User` | 通知が必要な場合にSlack Webhookを取得 |
+| Azureの構築担当者 | Key Vaultの `Key Vault Secrets Officer` | Bicepを実行したユーザーがシークレットを登録・更新 |
 
-GitHubの`dev` Environmentに次を設定します。
-
-| 種類 | 名前 | 用途 |
-|---|---|---|
-| Secrets | `AZURE_CLIENT_ID` | デプロイ用ユーザー割り当てIDのクライアントID |
-| Secrets | `AZURE_TENANT_ID` | AzureのテナントID |
-| Secrets | `AZURE_SUBSCRIPTION_ID` | 配置先サブスクリプションID |
-| Variables | `DEPLOY_ENV` | `dev`など、配置先名に使う環境名 |
-
-フェデレーション資格情報は対象リポジトリとEnvironmentに限定します。現在のワークフローはfeatureブランチからdevへ配置します。main取り込み・prd追加時には起動ブランチと環境の対応を見直します。実値を公開YAMLに固定しません。
+GitHub Actionsの配備では、GitHubが発行したOIDCトークンをMicrosoft Entra IDに渡します。AzureはフォークのリポジトリとGitHub Environmentをフェデレーション資格情報に照合します。配備ジョブは専用のユーザー割り当てIDを使い、対象Function Appに付与された `Website Contributor` でアプリを配備します。IDやEnvironmentの設定手順は[構築ガイド](create_guide.md#4-github-actionsを設定して配備する)にあります。
 
 ## 完了ログの監視
 
-```text
-08:00 配信 → 08:45 朝の完了ログを検索
-20:00 配信 → 20:45 夜の完了ログを検索
-```
+Logic Appは08:45と20:45 JSTに、Log Analyticsの `AppTraces` をKQLで検索します。
 
-Recurrenceは`Day / interval 1 / Tokyo Standard Time / hours [8,20] / minutes [45]`です。検索HTTPはPOST、本文は次の形式です。
+1. `app/settings.json` からBicep経由で渡された配信時刻を使い、直近の配信予定時刻を求めます。
+2. その予定時刻から検索時点までを対象に、指定したApplication Insightsの `Azure news delivery completed:` で始まるログを数えます。
 
-```json
-{
-  "query": "let expected = bin_at(now(), 12h, datetime(2026-01-01T23:00:00Z)); AppTraces | where TimeGenerated between (expected .. now()) | where _ResourceId endswith '/components/<APPLICATION_INSIGHTS_NAME>' | where Message startswith 'Azure news delivery completed:' | summarize Completed=count()",
-  "timespan": "P1D"
-}
-```
+| 検索結果 | Slackへの通知 |
+| --- | --- |
+| 完了ログが1件以上 | 通知なし。新着0件で正常終了した場合も含む |
+| 完了ログが0件 | 配信完了を確認できなかったことを通知 |
+| 検索に失敗またはタイムアウト | 配信状況が未確認であることを通知 |
 
-`<APPLICATION_INSIGHTS_NAME>`を対象リソース名に置き換えます。`bin_at`は直近のJST08:00・20:00を求める基準合わせで、基準日時にワークフローを起動する設定ではありません。
+通知時だけKey VaultからWebhookを取得し、通知先URLをLogic Appの実行履歴に表示しないよう、シークレット取得と送信の入出力を保護します。Slackへの監視通知は自動再試行しません。
 
-- URI：`https://api.loganalytics.azure.com/v1/workspaces/<WORKSPACE_ID>/query`
-- マネージドID認証のAudience：`https://api.loganalytics.io`
-- ワークスペース名ではなく、ワークスペースIDを指定します。
+完了ログがあっても個々の記事の配信成功までは確認できません。手動実行の完了ログも集計対象です。ログの取り込みが遅れた場合は警告が出ることがあり、Logic App自体が起動しなければこの仕組みからは通知されません。
 
-| 検索結果 | Slack通知 |
-|---|---|
-| 成功・`Completed`が1以上 | なし。記事0件の正常終了も含む |
-| 成功・`Completed`が0 | `⚠️【Azure Functions】配信完了を確認できませんでした。` |
-| 検索失敗・タイムアウト | `⚠️【Logic Apps】ログ検索に失敗しました。配信状況は未確認です。` |
-
-検索失敗・タイムアウト後も判定へ進むよう、Composeの実行条件を設定します。通知が必要な場合だけKey VaultからWebhookを取得し、HTTPのSecure inputs / outputsを有効にします。監視通知の送信HTTPは再試行なしです。
-
-完了ログは全件成功の証明ではありません。手動実行も検索に含まれ、ログ遅延で誤警告が起きる場合があります。Logic Apps・Key Vault・Slack自体の障害では通知できません。応答の`Completed`欠落は現在の式では0扱いです。
-
-## コストと再現範囲
-
-月50円以内は目標です。翻訳の入力・出力トークン、Functionsの実行時間、Storage操作、ログ、Key Vault、Logic Apps、LINEの利用量で変わります。翻訳月300回は金額の固定上限ではありません。
-
-Always Readyは0、監視検索は1日2回とし、記事本文や検索用データベースは保持しません。StorageにはFunctions基盤のアクセスもあるため、アプリの実行回数だけで操作料金を見積もらないでください。費用はCost Managementの実績と契約価格で確認します。
-
-現時点ではPortalで構築したdev環境が対象です。Bicepによるリソース作成・権限設定・監視構築と、prd環境は今後の対応範囲です。
-
-## 参考資料（日本語）
-
-- [Flex従量課金](https://learn.microsoft.com/ja-jp/azure/azure-functions/flex-consumption-plan)
-- [Key Vault参照](https://learn.microsoft.com/ja-jp/azure/app-service/app-service-key-vault-references)
-- [Logic AppsのマネージドID認証](https://learn.microsoft.com/ja-jp/azure/logic-apps/authenticate-with-managed-identity)
-- [Recurrenceの設定](https://learn.microsoft.com/ja-jp/azure/connectors/connectors-native-recurrence)
-- [Log Analytics APIの認証](https://learn.microsoft.com/ja-jp/azure/azure-monitor/logs/api/access-api)
-- [KQLのbin_at](https://learn.microsoft.com/ja-jp/kusto/query/bin-at-function)
+費用の実績は[README](../README.md#利用技術と費用)、実行や保存の上限は[料金と保持期間](app.md#料金と保持期間)を参照してください。

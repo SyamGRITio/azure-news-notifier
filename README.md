@@ -10,42 +10,21 @@ AzureのRSS / Atomを毎日 **08:00・20:00（日本時間）** に確認し、�
 
 ## 配信と監視の全体像
 
-```mermaid
-flowchart LR
-    RSS["RSS / Atom配信元"]
-    Slack["Slack"]
-    LINE["LINE（任意）"]
-
-    subgraph Azure["Azure"]
-        Functions["Azure Functions<br/>08:00・20:00 JST"]
-        Foundry["Azure AI Foundry<br/>GPT-5.4 mini"]
-        Blob[("Blob Storage<br/>配信状態")]
-        Vault[("Key Vault<br/>通知用シークレット")]
-        Logs[("Application Insights<br/>Log Analytics")]
-        Monitor["監視用Logic App<br/>08:45・20:45 JST"]
-    end
-
-    Functions -->|RSSを取得| RSS
-    Functions -->|翻訳| Foundry
-    Functions <-->|配信履歴・残件| Blob
-    Functions -->|シークレット参照| Vault
-    Functions -->|記事ごとに配信| Slack
-    Functions -->|まとめて配信| LINE
-    Functions -->|実行ログ| Logs
-    Monitor -->|完了ログを検索| Logs
-    Monitor -->|Webhookを取得| Vault
-    Monitor -->|完了を確認できない場合に通知| Slack
-```
+![Azure Functionsの配信とLogic Appsによる完了監視](docs/images/architecture.png)
 
 ## 配信例
 
-架空の記事の例です。Slackでは記事ごとに投稿し、最後に実行結果を通知します。LINEを有効にすると、記事をまとめて送ります。
+**Slack**では、記事のタイトル・概要・リンクを記事ごとに投稿します。
 
-> **Azure Functionsに新しい監視機能が追加されました**
->
-> 実行状況を確認するための機能がプレビューで提供されます。
->
-> https://example.com/azure-update
+![Slackに届いた記事](docs/images/slack-delivery-example.png)
+
+新着がない回も、Slackに結果を通知します。
+
+![Slackの新着なし通知](docs/images/slack-no-new-articles-example.png)
+
+**LINE（任意）** を有効にすると、複数の記事をまとめて送ります。
+
+![LINEに届いたまとめ配信](docs/images/line-delivery-example.png)
 
 ## 工夫した点
 
@@ -66,5 +45,3 @@ Azure Functions（Flex Consumption・Python 3.12）、Blob Storage、Key Vault�
 運用例では、2026年12月12日時点のAzure費用は **実績5.77円、月末予測24.54円** でした。実績の主な内訳はStorage 2.93円、Foundry Models 2.80円です。Microsoft BuildやIgniteの開催月は、対象記事と翻訳が増えると費用が上振れします。月100円程度は繁忙月の想定で、実績や上限ではありません。[料金を抑える設定](docs/app.md#料金と保持期間)
 
 ![Azureのコスト分析。実績5.77円、月末予測24.54円。](docs/images/azure-cost-dec-2026-public.png)
-
-サブスクリプション名は公開用に伏せています。

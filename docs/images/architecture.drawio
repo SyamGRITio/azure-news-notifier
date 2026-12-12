@@ -29,7 +29,7 @@
         <mxCell id="foundry-title" value="Microsoft Foundry" style="text;html=0;strokeColor=none;fillColor=none;fontFamily=Meiryo;align=center;verticalAlign=middle;whiteSpace=wrap;fontSize=19;fontColor=#16324F;fontStyle=1;" vertex="1" parent="foundry">
           <mxGeometry as="geometry" x="7" y="65" width="176" height="28" />
         </mxCell>
-        <mxCell id="foundry-sub" value="gpt-5-nano / 日本語訳" style="text;html=0;strokeColor=none;fillColor=none;fontFamily=Meiryo;align=center;verticalAlign=middle;whiteSpace=wrap;fontSize=14;fontColor=#4C6173;" vertex="1" parent="foundry">
+        <mxCell id="foundry-sub" value="GPT-5.4 mini / 日本語訳" style="text;html=0;strokeColor=none;fillColor=none;fontFamily=Meiryo;align=center;verticalAlign=middle;whiteSpace=wrap;fontSize=14;fontColor=#4C6173;" vertex="1" parent="foundry">
           <mxGeometry as="geometry" x="7" y="95" width="176" height="25" />
         </mxCell>
         <mxCell id="vault" value="" style="rounded=1;arcSize=8;html=0;fillColor=#FFFFFF;strokeColor=#C4D4E2;strokeWidth=1.3;container=1;collapsible=0;" vertex="1" parent="1">
@@ -41,7 +41,7 @@
         <mxCell id="vault-title" value="Key Vault" style="text;html=0;strokeColor=none;fillColor=none;fontFamily=Meiryo;align=center;verticalAlign=middle;whiteSpace=wrap;fontSize=19;fontColor=#16324F;fontStyle=1;" vertex="1" parent="vault">
           <mxGeometry as="geometry" x="7" y="65" width="176" height="28" />
         </mxCell>
-        <mxCell id="vault-sub" value="Webhook・LINEトークン" style="text;html=0;strokeColor=none;fillColor=none;fontFamily=Meiryo;align=center;verticalAlign=middle;whiteSpace=wrap;fontSize=14;fontColor=#4C6173;" vertex="1" parent="vault">
+        <mxCell id="vault-sub" value="Slack・LINEの接続設定" style="text;html=0;strokeColor=none;fillColor=none;fontFamily=Meiryo;align=center;verticalAlign=middle;whiteSpace=wrap;fontSize=14;fontColor=#4C6173;" vertex="1" parent="vault">
           <mxGeometry as="geometry" x="7" y="95" width="176" height="25" />
         </mxCell>
         <mxCell id="func" value="" style="rounded=1;arcSize=8;html=0;fillColor=#FFFFFF;strokeColor=#C4D4E2;strokeWidth=1.3;container=1;collapsible=0;" vertex="1" parent="1">
@@ -65,7 +65,7 @@
         <mxCell id="storage-title" value="Storage / Blob" style="text;html=0;strokeColor=none;fillColor=none;fontFamily=Meiryo;align=center;verticalAlign=middle;whiteSpace=wrap;fontSize=19;fontColor=#16324F;fontStyle=1;" vertex="1" parent="storage">
           <mxGeometry as="geometry" x="7" y="65" width="176" height="28" />
         </mxCell>
-        <mxCell id="storage-sub" value="配信履歴・訳文・排他" style="text;html=0;strokeColor=none;fillColor=none;fontFamily=Meiryo;align=center;verticalAlign=middle;whiteSpace=wrap;fontSize=14;fontColor=#4C6173;" vertex="1" parent="storage">
+        <mxCell id="storage-sub" value="state.json・排他" style="text;html=0;strokeColor=none;fillColor=none;fontFamily=Meiryo;align=center;verticalAlign=middle;whiteSpace=wrap;fontSize=14;fontColor=#4C6173;" vertex="1" parent="storage">
           <mxGeometry as="geometry" x="7" y="95" width="176" height="30" />
         </mxCell>
         <mxCell id="appi" value="" style="rounded=1;arcSize=8;html=0;fillColor=#FFFFFF;strokeColor=#C4D4E2;strokeWidth=1.3;container=1;collapsible=0;" vertex="1" parent="1">

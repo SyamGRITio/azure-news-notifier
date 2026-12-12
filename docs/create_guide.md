@@ -2,7 +2,7 @@
 
 [README](../README.md) / [構築後の設定・運用](app.md)
 
-GitHubの自分のリポジトリから、AzureにRSS通知アプリを構築します。以下は本番用の `prd` を東日本に構築するPowerShell手順です。検証用の `dev` を使う場合は、環境名・パラメーターファイル・GitHub Environment・ワークフローを `dev` に揃えます。
+自分のAzureにRSS通知アプリを構築します。このガイドでは、PowerShellで東日本に本番環境（`prd`）を1つ作ります。
 
 ## 1. 準備
 
@@ -32,26 +32,49 @@ if ($LASTEXITCODE -ne 0) { throw 'サブスクリプションを選択できま�
 az bicep version
 ```
 
+`az bicep version` で、Azure CLIが実際に使うBicepのバージョンを確認します。この手順は `0.49.2` でコンパイルを確認しています。古い場合は、Azure CLIで管理しているBicepを `az bicep upgrade` で更新し、バージョンを再確認します。[Bicepのリリース情報](https://github.com/Azure/bicep/releases/latest)
+
 ## 2. Azureリソースを作る
 
-Azureでは、Foundryのカスタムサブドメインなどが公開元の環境と重複しないよう、リソース名の接尾辞 `region` に小文字の英数字で1〜7文字を指定します。以下では `jpe1234` を例に使います。Azureのリージョンは `location = 'japaneast'` が指定します。[Azureリソースの命名規則](https://learn.microsoft.com/ja-jp/azure/azure-resource-manager/management/resource-name-rules)
+### 2.1 パラメーターファイルを用意する
 
-新規構築用のサンプルは `useGeneratedSuffix = true` を指定しています。Key VaultとStorageでは `region` の代わりに、リソースグループIDのハッシュから作る4文字を末尾に使います。同じグループで再実行しても変わりません。例は `kv-azurenews-prd-p7x2` と `stazurenewsprdp7x2` です。
-
-リポジトリ直下でサンプルをコピーし、フォークの識別情報を確認します。GitHub CLIに未ログインなら、先に `gh auth login` を実行します。
+リポジトリ直下で見本をコピーします。次に、自分のフォークの所有者名・所有者ID・リポジトリIDを表示します。GitHub CLIに未ログインなら、先に `gh auth login` を実行します。
 
 ```powershell
-$regionCode = Read-Host 'リソース名の接尾辞（小文字の英数字、1〜7文字）'
-if ($regionCode -cnotmatch '^[a-z0-9]{1,7}$') { throw '接尾辞は小文字の英数字で1〜7文字にしてください。' }
 Copy-Item infra/parameters/prd.bicepparam.example infra/parameters/prd.bicepparam
 gh api "repos/$forkOwner/azure-news-notifier" --jq '{owner: .owner.login, owner_id: .owner.id, repository_id: .id}'
 ```
 
-コピーした `infra/parameters/prd.bicepparam` の `region` を `$regionCode` に入力した値に変更します。`githubAccount` には `所有者名@所有者ID`、`githubRepositoryId` にはフォークのリポジトリIDを文字列で設定します。この実ファイルはGitの管理対象外です。
+コピーした `infra/parameters/prd.bicepparam` を開き、次の3か所を書き換えます。
+
+| 書き換える項目 | 入れる値 | 例 |
+| --- | --- | --- |
+| `region` | 自分のリソース名の末尾に付ける文字。小文字の英数字で1〜7文字 | `jpe1234` |
+| `githubAccount` | 上のコマンドで出た `owner` と `owner_id` を `@` でつないだもの | `example-user@12345678` |
+| `githubRepositoryId` | 上のコマンドで出た `repository_id`。数字を引用符で囲む | `987654321` |
+
+編集後の例です。`region` とGitHubの値は自分のものに置き換えます。
+
+```bicep
+using '../main.bicep'
+
+param env = 'prd'
+param location = 'japaneast'
+param region = 'jpe1234'
+param useGeneratedSuffix = true
+param githubAccount = 'example-user@12345678'
+param githubRepositoryId = '987654321'
+```
+
+**設置先は `location`** です。`japaneast` は東日本を指します。`region` は名前に使う値で、たとえばFoundryの名前は `aif-azurenews-prd-jpe1234` になります。公開元の `jpe` のままだと名前が重複するため、自分の値を選びます。Key VaultとStorageの末尾は、見本の `useGeneratedSuffix = true` により自動で4文字が付きます。
+
+### 2.2 Azureに配備する
 
 最初のコマンドでリソースグループを作ります。次にwhat-ifを実行し、予定される変更を確認してから、最後の `create` に進みます。ファイル名はリポジトリにある `resauceGroup.bicep` を使います。
 
 ```powershell
+$regionCode = Read-Host 'prd.bicepparam の region に書いた値'
+if ($regionCode -cnotmatch '^[a-z0-9]{1,7}$') { throw '小文字の英数字で1〜7文字を入力してください。' }
 $resourceGroup = "rg-azurenews-prd-$regionCode"
 az deployment sub create --location japaneast --template-file infra/resauceGroup.bicep --parameters env=prd "region=$regionCode" location=japaneast
 az deployment group what-if --resource-group $resourceGroup --parameters infra/parameters/prd.bicepparam
@@ -91,7 +114,7 @@ LINEを後から有効化する場合はシークレットを作り、削除し�
 
 Azure側のフェデレーション資格情報は、`repo:OWNER@OWNER_ID/azure-news-notifier@REPO_ID:environment:prd` と照合します。旧形式のsubjectを使うリポジトリでは、GitHubで変更不可のIDを含める設定（immutable subject）に切り替える必要があります。カスタムsubjectを使用している場合も一致を確認してください。[GitHub OIDCリファレンス](https://docs.github.com/en/actions/reference/security/oidc#immutable-subject-claims)
 
-GitHubの **Actions** で、`prd-deploy.yml` のワークフローを選び、`main` を指定して **Run workflow** を実行します。表示名に含まれる `-jpe` は初期値のままでも、デプロイ先は手順1の `app-name` で決まります。ワークフローはpytest、アプリのパッケージ化、AzureへのOIDCログイン、Functionsへのリモートビルド・配備を行います。`prd` は `main` の `app/**` 変更時にも起動します。`dev` は手動実行です。
+GitHubの **Actions** で、`prd-deploy.yml` のワークフローを選び、`main` を指定して **Run workflow** を実行します。デプロイ先は手順1の `app-name` で決まります。ワークフローはテスト後にアプリを配備し、以後は `main` の `app/**` を更新したときにも起動します。
 
 ## 5. 動作確認
 
