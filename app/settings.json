@@ -6,7 +6,7 @@
     ],
     "monthly_translation_limit": 300,
     "run_seconds": 900,
-    "first_run_lookback_hours": 24
+    "first_run_lookback_hours": 12
   },
   "foundry": {
     "deployment": "translation",

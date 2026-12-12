@@ -7,7 +7,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
@@ -148,6 +148,7 @@ def run_smoke_test(
             "既読にはしていません。"
         ) from None
     state.delivered_urls.add(selected.url)
+    state.slack_delivered_at[selected.url] = datetime.now(UTC)
     save_state(state)
     return digest
 

@@ -39,6 +39,8 @@ class DeliveryState:
     line_inflight: dict | None = None
     # 再送の重複防止期限を過ぎた、結果未確定のURL。成功履歴とは分けて保留する。
     line_uncertain_urls: set[str] = field(default_factory=set)
+    slack_delivered_at: dict[str, datetime] = field(default_factory=dict)
+    line_delivered_at: dict[str, datetime] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

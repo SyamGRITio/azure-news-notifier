@@ -5,7 +5,7 @@ import os
 import re
 import threading
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from .feed_parser import is_article_url, parse_timestamp
@@ -41,10 +41,12 @@ def _encode(state: DeliveryState) -> bytes:
     data = {
         "month": state.month,
         "translation_attempts": state.translation_attempts,
-        "delivered_urls": sorted(state.delivered_urls),
+        "delivered_urls": _history_data(state.delivered_urls, state.slack_delivered_at),
     }
     if state.line_delivered_urls is not None:
-        data["line_delivered_urls"] = sorted(state.line_delivered_urls)
+        data["line_delivered_urls"] = _history_data(
+            state.line_delivered_urls, state.line_delivered_at
+        )
     data.update(
         {
             "pending": {
@@ -68,28 +70,44 @@ def _encode(state: DeliveryState) -> bytes:
     return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
 
+def _history_data(urls: set[str], delivered_at: dict[str, datetime]) -> dict[str, str | None]:
+    return {
+        url: delivered_at[url].astimezone(UTC).isoformat() if url in delivered_at else None
+        for url in sorted(urls)
+    }
+
+
+def _read_history(value: object) -> tuple[set[str], dict[str, datetime]]:
+    if isinstance(value, list) and all(isinstance(url, str) for url in value):
+        return set(value), {}
+    if isinstance(value, dict) and all(
+        isinstance(url, str) and (stamp is None or isinstance(stamp, str))
+        for url, stamp in value.items()
+    ):
+        return set(value), {
+            url: parse_timestamp(stamp) for url, stamp in value.items() if stamp is not None
+        }
+    raise ValueError("Invalid delivery history; restore a valid backup before retrying")
+
+
 def _decode(data: bytes) -> DeliveryState:
     value = json.loads(data)
     if not isinstance(value, dict):
         raise ValueError("Invalid state file")
     month = value.get("month")
     attempts = value.get("translation_attempts")
-    urls = value.get("delivered_urls")
     if (
         not isinstance(month, str)
         or (month != "" and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month))
         or type(attempts) is not int
         or not 0 <= attempts <= 1_000_000
-        or not isinstance(urls, list)
-        or not all(isinstance(url, str) for url in urls)
     ):
         raise ValueError("Invalid state; restore a valid backup before retrying")
-    line_urls = value.get("line_delivered_urls")
-    if line_urls is not None and (
-        not isinstance(line_urls, list) or not all(isinstance(url, str) for url in line_urls)
-    ):
-        raise ValueError("Invalid LINE delivery state")
-    state = DeliveryState(month, attempts, set(urls), None if line_urls is None else set(line_urls))
+    urls, slack_delivered_at = _read_history(value.get("delivered_urls"))
+    state = DeliveryState(month, attempts, urls, slack_delivered_at=slack_delivered_at)
+    line_history = value.get("line_delivered_urls")
+    if line_history is not None:
+        state.line_delivered_urls, state.line_delivered_at = _read_history(line_history)
     pending, cursors = value.get("pending", {}), value.get("feed_cursors", {})
     if not isinstance(pending, dict) or not isinstance(cursors, dict):
         raise ValueError("Invalid delivery checkpoints")
